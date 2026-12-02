@@ -5,10 +5,13 @@
 package masternode
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -28,16 +31,12 @@ const (
 	sharedCollateralScripthash = "53736f32ba7e196c3b66cac97b64773e6ab03c42da90e407c23049029385e4bd"
 
 	// ownerGap is how many owner indexes past the last used one discovery
-	// derives before it stops looking for the wallet's registrations.
-	ownerGap = 20
-
-	// rescanDepth is how far below the tip a scan saves its cursor, which is
-	// also how many blocks an incremental scan reads again, in case the
-	// server's history lags its headers. A reorg this deep leaves the cursor's
-	// block in the chain, so the scan stays incremental. An entry the server
-	// lists more than this many blocks late is not seen by Refresh, only by
-	// Discover, so a caller should run Discover on startup and now and then.
-	rescanDepth = 6
+	// derives before it stops looking for the wallet's registrations. An
+	// index is reserved for every offer, registered or not, so a wallet that
+	// makes this many offers that never register, and then joins a masternode,
+	// does not see it after a restore from seed. It is not found until the
+	// counter is raised past the gap.
+	ownerGap = 100
 )
 
 var (
@@ -46,10 +45,27 @@ var (
 	// ErrDissolved is returned for a masternode whose collateral a mined
 	// transaction has spent.
 	ErrDissolved = errors.New("shared masternode is dissolved")
-	// ErrUnprovable is returned by a scan that finished but skipped a
-	// transaction of the wallet's that is below the headers the chain holds, so
-	// it cannot be proven. What the scan proved is saved.
+	// ErrUnprovable is returned by a Discover or Refresh that finished but
+	// skipped a transaction of the wallet's that is below the headers the chain
+	// holds, so it cannot be proven. What it proved is saved.
 	ErrUnprovable = errors.New("transaction below the chain's headers cannot be proven")
+	// ErrSharedHistory is returned by Discover when the server will not give
+	// the history of the shared collateral script, which every shared
+	// masternode on the network adds to and a server refuses past its limit.
+	// Nothing else reads it: a registration can still be added with Track or
+	// TrackTxID.
+	ErrSharedHistory = errors.New("the server does not return the history of the shared collateral script")
+	// ErrHeadersBehind is returned by Discover when the server's history has a
+	// transaction above the chain's tip. Nothing is marked as read, and a later
+	// Discover reads it once the headers have caught up.
+	ErrHeadersBehind = errors.New("the chain's headers are behind the server's history")
+	// ErrNotOurs is returned by Track for a registration that none of the
+	// wallet's owner keys is in.
+	ErrNotOurs = errors.New("not a registration of this wallet")
+	// ErrDeriveOwnerKey is wrapped by the error of a scan that could not derive
+	// an owner key, which is what a scan of a locked wallet gets when a hit
+	// moves its limit past the keys that were cached.
+	ErrDeriveOwnerKey = errors.New("cannot derive owner key")
 	// ErrStale is returned when the server's info is not for the chain tip
 	// the wallet has. The caller may retry.
 	ErrStale = errors.New("server masternode info is not at the tip")
@@ -64,6 +80,11 @@ type Chain interface {
 	// HeaderByHeight returns nil if the header is not known.
 	HeaderByHeight(height int32) *wire.BlockHeader
 	GetHistory(ctx context.Context, scripthash string) ([]electrum.HistoryEntry, error)
+	// GetTransactionVerbose returns the server's view of a transaction, with
+	// the hash of its block if it is mined. Not every server has it.
+	GetTransactionVerbose(ctx context.Context, txid string) (*electrum.VerboseTx, error)
+	// HeaderByHash returns the height and header of a block the chain holds.
+	HeaderByHash(hash *chainhash.Hash) (int32, *wire.BlockHeader, bool)
 	// GetRawTransaction returns the hex of a transaction that hashes to txid.
 	GetRawTransaction(ctx context.Context, txid string) (string, error)
 	GetMerkle(ctx context.Context, txid string, height int32) (*electrum.MerkleProof, error)
@@ -92,12 +113,55 @@ type Manager struct {
 	mu        sync.RWMutex
 	mns       map[chainhash.Hash]*SharedMN
 	dissolved map[chainhash.Hash]Spend
-	owned     map[[protx.KeyIDSize]byte]struct{}
+	owned     map[[protx.KeyIDSize]byte]uint32 // the wallet's owner key ids by index
+	// hints are heights where Track was told a transaction is mined, tried
+	// before asking the server. They are not saved.
+	hints map[chainhash.Hash]int32
+	// hintTried is the height a hint last failed to prove at, so it is tried
+	// again only every askAgain blocks. It is guarded by mu and is cleared
+	// with its hint.
+	hintTried map[chainhash.Hash]int32
+
+	// seen are the transactions of a refund script's history that a Refresh
+	// has read and that do not spend a collateral of the wallet's, so it need
+	// not read them again: what a transaction spends never changes. It is
+	// guarded by syncMu and is lost on a restart.
+	seen map[chainhash.Hash]struct{}
+	// asked is the height a tracked transaction was last asked the server for,
+	// which did not know it, and idle counts the Refreshes a tracked
+	// dissolution has spent nothing held. Both are guarded by syncMu.
+	asked map[chainhash.Hash]int32
+	idle  map[chainhash.Hash]int
+	// unknownSince is the height a tracked registration was first asked the
+	// server for and not known, since when it has not been known to it.
+	unknownSince map[chainhash.Hash]int32
+	// refundAt is the height the refund scripts were last read at.
+	refundAt int32
+	// refundSoon is set when the next read was brought forward, and
+	// refundRetrying when the read in progress was, so it is not brought
+	// forward again. Both are guarded by syncMu.
+	refundSoon, refundRetrying bool
+	// refundSeen are the masternodes the last read was of, and refundFailed the
+	// height each refund script that a server would not give failed at.
+	refundSeen   map[chainhash.Hash]struct{}
+	refundFailed map[string]int32
+}
+
+// hint remembers the height a transaction was in, to try first.
+func (m *Manager) hint(id chainhash.Hash, height int32) {
+	m.mu.Lock()
+	m.hints[id] = height
+	delete(m.hintTried, id)
+	m.mu.Unlock()
 }
 
 // NewManager loads the stored state. It makes no network calls.
 func NewManager(chain Chain, store *Store, keys KeyDeriver, coinType uint32, net *chaincfg.Params) (*Manager, error) {
-	m := &Manager{chain: chain, store: store, keys: keys, coinType: coinType, net: net}
+	m := &Manager{
+		chain: chain, store: store, keys: keys, coinType: coinType, net: net,
+		hints: make(map[chainhash.Hash]int32), hintTried: make(map[chainhash.Hash]int32), seen: make(map[chainhash.Hash]struct{}),
+		asked: make(map[chainhash.Hash]int32), refundSeen: make(map[chainhash.Hash]struct{}), refundFailed: make(map[string]int32), idle: make(map[chainhash.Hash]int), unknownSince: make(map[chainhash.Hash]int32),
+	}
 	snap, err := store.Load()
 	if err != nil {
 		return nil, err
@@ -130,15 +194,22 @@ func (m *Manager) install(snap Snapshot) error {
 	if err != nil {
 		return err
 	}
-	owned := make(map[[protx.KeyIDSize]byte]struct{}, len(snap.OwnerKeyIDs))
-	for id := range snap.OwnerKeyIDs {
-		owned[id] = struct{}{}
+	owned := make(map[[protx.KeyIDSize]byte]uint32, len(snap.OwnerKeyIDs))
+	for id, idx := range snap.OwnerKeyIDs {
+		owned[id] = idx
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.mns = mns
 	m.dissolved = snap.Dissolutions
-	m.owned = owned
+	// The cached ids only grow. PrimeOwnerKeys adds to them without waiting for
+	// a scan, so a scan that read the store before it must not drop what it added.
+	if m.owned == nil {
+		m.owned = make(map[[protx.KeyIDSize]byte]uint32, len(owned))
+	}
+	for id, idx := range owned {
+		m.owned[id] = idx
+	}
 	return nil
 }
 
@@ -158,7 +229,7 @@ func ownerKeyID(d KeyDeriver, coinType, idx uint32) ([protx.KeyIDSize]byte, erro
 	var id [protx.KeyIDSize]byte
 	key, err := OwnerKey(d, coinType, idx)
 	if err != nil {
-		return id, fmt.Errorf("derive owner key %d: %w", idx, err)
+		return id, fmt.Errorf("%w %d: %w", ErrDeriveOwnerKey, idx, err)
 	}
 	defer key.Zero()
 	copy(id[:], btcutil.Hash160(key.PubKey().SerializeCompressed()))
@@ -205,35 +276,43 @@ func (m *Manager) unchanged(height int32, block chainhash.Hash) bool {
 	return hdr != nil && hdr.BlockHash() == block
 }
 
-// Discover reads the whole history of the shared collateral script. Use it to
-// restore a wallet.
-func (m *Manager) Discover(ctx context.Context) error {
-	return m.scan(ctx, true)
-}
-
-// Refresh reads what is new since the last scan, from the cursor, which is
-// rescanDepth blocks below the tip of that scan. If the chain has reorganised
-// past the cursor's block, it reads everything again.
-//
-// Either way, what is stored stays while the block that proved it is still in
-// the chain, whatever the server's history says now: a server that leaves
-// a masternode out, or a spend out, cannot make the wallet forget it. It is
-// dropped only when its block is gone, and found again if the new chain has it.
-func (m *Manager) Refresh(ctx context.Context) error {
-	return m.scan(ctx, false)
-}
-
-// cursorFor is the cursor to save after a scan to tip: the block rescanDepth
-// below it, which a reorg of that depth leaves in the chain, or the tip itself
-// if that block has no header.
-func (m *Manager) cursorFor(tip int32, tipHdr *wire.BlockHeader) *Cursor {
-	h := max(tip-rescanDepth, m.chain.StartHeight(), 1)
-	if h < tip {
-		if hdr := m.chain.HeaderByHeight(h); hdr != nil {
-			return &Cursor{Height: h, Hash: hdr.BlockHash()}
+// reconcile keeps what is stored while its block is in the chain: a
+// registration whose block is gone is dropped with its spend, and a spend whose
+// block is gone alone. What is dropped is tracked again, to be proven by the
+// block it is in now. It returns the masternodes that stay and the
+// transaction ids that are already known.
+func (m *Manager) reconcile(snap Snapshot, stored map[chainhash.Hash]*SharedMN, up *Update) (map[chainhash.Hash]*SharedMN, map[chainhash.Hash]struct{}) {
+	live := make(map[chainhash.Hash]*SharedMN)
+	known := make(map[chainhash.Hash]struct{})
+	for h, mn := range stored {
+		r := snap.Registrations[h]
+		if !m.unchanged(r.Height, r.Block) {
+			m.hint(h, r.Height)
+			up.Drop = append(up.Drop, h)
+			up.Track = append(up.Track, r.Tx)
+			// Its spend goes with it, and is proven again with it.
+			if sp, ok := snap.Dissolutions[h]; ok && len(sp.Tx) > 0 {
+				m.hint(sp.TxID, sp.Height)
+				up.Track = append(up.Track, sp.Tx)
+			}
+			continue
+		}
+		live[h] = mn
+		known[h] = struct{}{}
+		if sp, ok := snap.Dissolutions[h]; ok {
+			if !m.unchanged(sp.Height, sp.Block) {
+				m.hint(sp.TxID, sp.Height)
+				up.DropDissolutions = append(up.DropDissolutions, h)
+				if len(sp.Tx) > 0 {
+					up.Track = append(up.Track, sp.Tx)
+				}
+				continue
+			}
+			up.Dissolutions[h] = sp
+			known[sp.TxID] = struct{}{}
 		}
 	}
-	return &Cursor{Height: tip, Hash: tipHdr.BlockHash()}
+	return live, known
 }
 
 type candidate struct {
@@ -244,7 +323,18 @@ type candidate struct {
 	mn     *SharedMN // set for a registration
 }
 
-func (m *Manager) scan(ctx context.Context, full bool) error {
+// Discover reads the whole history of the shared collateral script and finds
+// the registrations of the wallet's in it, and what dissolved them. It is for
+// restoring a wallet whose registrations it has no transaction ids for, and it
+// is best effort: every shared masternode on the network adds to that history,
+// and a server refuses to return one past its limit, which is ErrSharedHistory.
+// Nothing else reads it, and a registration the wallet knows the transaction
+// of is added with Track.
+//
+// What is stored stays while the block that proved it is still in the chain,
+// whatever the server's history says now: a server that leaves a masternode
+// out, or a spend out, cannot make the wallet forget it.
+func (m *Manager) Discover(ctx context.Context) error {
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
 
@@ -257,66 +347,30 @@ func (m *Manager) scan(ctx context.Context, full bool) error {
 	if tipHdr == nil {
 		return fmt.Errorf("no header at tip %d", tip)
 	}
-	// The cursor is rescanDepth blocks below the tip it was saved at, so a
-	// reorg of up to that depth, which is routine, leaves its block in the
-	// chain and the scan incremental. A cursor block that is gone means a deeper
-	// reorg, which can move anything, and everything is read again.
-	if !full {
-		cur := snap.Cursor
-		if cur.Height <= 0 {
-			full = true
-		} else if h := m.chain.HeaderByHeight(cur.Height); h == nil || h.BlockHash() != cur.Hash {
-			full = true
-		}
-	}
-	from := int32(0)
-	if !full {
-		from = snap.Cursor.Height
-	}
-
 	stored, err := parseRegistrations(snap)
 	if err != nil {
 		return err
 	}
-	up := Update{
-		Dissolutions: make(map[chainhash.Hash]Spend),
-		Cursor:       m.cursorFor(tip, tipHdr),
-	}
-	// What is stored stays while its block does. A registration whose block is
-	// gone is dropped with its spend, and a spend whose block is gone alone.
-	live := make(map[chainhash.Hash]*SharedMN)
-	known := make(map[chainhash.Hash]struct{})
-	for h, mn := range stored {
-		r := snap.Registrations[h]
-		if !m.unchanged(r.Height, r.Block) {
-			up.Drop = append(up.Drop, h)
-			continue
-		}
-		live[h] = mn
-		known[h] = struct{}{}
-		if sp, ok := snap.Dissolutions[h]; ok {
-			if !m.unchanged(sp.Height, sp.Block) {
-				up.DropDissolutions = append(up.DropDissolutions, h)
-				continue
-			}
-			up.Dissolutions[h] = sp
-			known[sp.TxID] = struct{}{}
-		}
-	}
+	up := Update{Dissolutions: make(map[chainhash.Hash]Spend)}
+	live, known := m.reconcile(snap, stored, &up)
 
-	// The server returns the whole history of the script, which every shared
-	// masternode on the network adds to, and a server may refuse one past its
-	// size limit. Reading only what changed needs a status subscription or a
-	// per-masternode marker, which is not done yet.
 	history, err := m.chain.GetHistory(ctx, sharedCollateralScripthash)
 	if err != nil {
-		return fmt.Errorf("history: %w", err)
+		return fmt.Errorf("%w: %w", ErrSharedHistory, err)
 	}
+	// A server ahead of the headers has entries that cannot be proven yet, and
+	// a Discover that skipped them must not be taken for one that read them.
+	for _, e := range history {
+		if e.Height > tip {
+			return ErrHeadersBehind
+		}
+	}
+	// Discovery has read the history to this block.
+	up.Cursor = &Cursor{Height: tip, Hash: tipHdr.BlockHash()}
 	var cands []*candidate
 	for _, e := range history {
-		// Mempool entries are not proven, and entries above the headers are
-		// read once the headers catch up.
-		if e.Height <= from || e.Height > tip {
+		// Mempool entries are not proven.
+		if e.Height <= 0 {
 			continue
 		}
 		id, err := chainhash.NewHashFromStr(e.TxHash)
@@ -382,9 +436,12 @@ func (m *Manager) scan(ctx context.Context, full bool) error {
 		up.Registrations = append(up.Registrations, Registration{Height: c.height, Block: block, Tx: c.raw})
 		live[c.txid] = c.mn
 	}
-	// Any transaction that spends a collateral dissolves it, whatever its
-	// type, so a registration is checked too.
+	// Only a dissolution can spend a shared collateral, by consensus, and Save
+	// refuses any other type.
 	for _, c := range cands {
+		if c.tx.Type != txTypeProDis {
+			continue
+		}
 		for h, mn := range live {
 			if !mn.SpendsCollateral(c.tx) {
 				continue
@@ -397,7 +454,7 @@ func (m *Manager) scan(ctx context.Context, full bool) error {
 			if err != nil {
 				return err
 			}
-			up.Dissolutions[h] = Spend{Height: c.height, Block: block, TxID: c.txid}
+			up.Dissolutions[h] = Spend{Height: c.height, Block: block, TxID: c.txid, Tx: c.raw}
 		}
 	}
 	if err := m.store.Save(up); err != nil {
@@ -547,4 +604,116 @@ func (m *Manager) StakedAmount() int64 {
 		}
 	}
 	return total
+}
+
+// OwnerIndex returns the owner index of one of the wallet's owner key ids. It
+// knows only the ids that have been derived and cached.
+func (m *Manager) OwnerIndex(id [protx.KeyIDSize]byte) (uint32, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	idx, ok := m.owned[id]
+	return idx, ok
+}
+
+// NeedsKeys reports whether a scan could need a key that is not cached, so that
+// it fails while the wallet is locked: some index below the owner counter plus
+// the gap has no cached key id.
+func (m *Manager) NeedsKeys() (bool, error) {
+	snap, err := m.store.Load()
+	if err != nil {
+		return false, err
+	}
+	return uint64(len(snap.OwnerKeyIDs)) < uint64(snap.NextOwner)+ownerGap, nil
+}
+
+// PrimeOwnerKeys derives and caches the owner key id of every index below the
+// owner counter plus the gap, which is every index a scan looks at, so that a
+// scan needs no key while the wallet is locked. It needs the wallet unlocked if
+// anything is missing, and does not wait for a scan.
+func (m *Manager) PrimeOwnerKeys() error {
+	snap, err := m.store.Load()
+	if err != nil {
+		return err
+	}
+	cached := make(map[uint32]struct{}, len(snap.OwnerKeyIDs))
+	for _, idx := range snap.OwnerKeyIDs {
+		cached[idx] = struct{}{}
+	}
+	newIDs := make(map[uint32][protx.KeyIDSize]byte)
+	limit := uint64(snap.NextOwner) + ownerGap
+	for idx := uint32(0); uint64(idx) < limit && idx <= maxMasternodeIdx; idx++ {
+		if _, ok := cached[idx]; ok {
+			continue
+		}
+		id, err := ownerKeyID(m.keys, m.coinType, idx)
+		if err != nil {
+			return err
+		}
+		newIDs[idx] = id
+	}
+	if len(newIDs) == 0 {
+		return nil
+	}
+	if err := m.store.Save(Update{OwnerKeyIDs: newIDs}); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for idx, id := range newIDs {
+		m.owned[id] = idx
+	}
+	return nil
+}
+
+// ReserveOwner reserves the next owner index and returns it with its key id,
+// which goes in a share table. The index is recorded as used before the key is
+// derived (see NewShareOwner), and the ids a scan will need are cached after, so
+// that the next scan does not need the wallet unlocked. If that fails the index
+// stays reserved. A reserved index is used for good, registered or not, and
+// discovery on a restore only looks ownerGap past the last registered one.
+func (m *Manager) ReserveOwner() (uint32, [protx.KeyIDSize]byte, error) {
+	idx, id, err := NewShareOwner(m.store, m.keys, m.coinType)
+	if err != nil {
+		return 0, id, err
+	}
+	if err := m.PrimeOwnerKeys(); err != nil {
+		return 0, id, fmt.Errorf("owner index %d is reserved: %w", idx, err)
+	}
+	return idx, id, nil
+}
+
+// Owned is a masternode the wallet has a share of.
+type Owned struct {
+	MN *SharedMN
+	// Shares are the indexes in MN.Shares of the wallet's own shares.
+	Shares []int
+	// Dissolution is the proven spend of the collateral, or nil.
+	Dissolution *Spend
+}
+
+// List returns copies of the wallet's masternodes, oldest first, as registered
+// (not with the server's info), with the dissolved ones.
+func (m *Manager) List() []Owned {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Owned, 0, len(m.mns))
+	for h, mn := range m.mns {
+		o := Owned{MN: mn.clone()}
+		for i := range mn.Shares {
+			if _, ok := m.owned[mn.Shares[i].KeyIDOwner]; ok {
+				o.Shares = append(o.Shares, i)
+			}
+		}
+		if sp, ok := m.dissolved[h]; ok {
+			o.Dissolution = &sp
+		}
+		out = append(out, o)
+	}
+	slices.SortFunc(out, func(a, b Owned) int {
+		if c := cmp.Compare(a.MN.RegisteredHeight, b.MN.RegisteredHeight); c != 0 {
+			return c
+		}
+		return bytes.Compare(a.MN.ProTxHash[:], b.MN.ProTxHash[:])
+	})
+	return out
 }

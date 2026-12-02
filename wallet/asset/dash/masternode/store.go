@@ -21,16 +21,25 @@ var (
 	storeBucket  = []byte("dashmn")
 	nextKey      = []byte("next")
 	cursorKey    = []byte("cursor")
+	txReadKey    = []byte("txread")
 	ownersBucket = []byte("owners")
 	regsBucket   = []byte("regs")
 	versionKey   = []byte("version")
 	// dissolvedBucket holds the proven spends of registered collaterals.
 	dissolvedBucket = []byte("dissolved")
+	// trackedBucket holds the wallet's own registrations and dissolutions that
+	// are not proven yet, by transaction id, as raw transactions.
+	trackedBucket = []byte("tracked")
+	// walletBucket marks the tracked transactions that came from the wallet's
+	// own transactions, by transaction id, as opposed to those a reorg put back
+	// or that were added by id, which the wallet has no record of.
+	walletBucket = []byte("fromwallet")
 )
 
-// storeVersion is the layout of the store. A record format or bucket change
-// raises it, so a store written by another layout is refused and not read as
-// this one.
+// storeVersion is the layout of the store. Once a store has shipped, a record
+// format or bucket change raises it, so a store written by another layout is
+// refused and not read as this one. None has shipped, so the buckets and records
+// added while this is under review are part of version 1.
 const storeVersion = 1
 
 // legacyVersion is the layout of a store with no version recorded: the only
@@ -38,9 +47,10 @@ const storeVersion = 1
 const legacyVersion = 1
 
 // Store keeps what a shared masternode wallet cannot recompute: the owner
-// index counter, the owner key ids it has derived, how far discovery has
-// scanned, and each registration found, as its raw transaction. Everything else
-// is rebuilt from these and the chain.
+// index counter, the owner key ids it has derived, how far Discover has
+// read, each registration found, as its raw transaction, and the wallet's
+// own transactions it is waiting to prove. Everything else is rebuilt from
+// these and the chain.
 type Store struct {
 	db walletdb.DB
 }
@@ -88,7 +98,7 @@ func NewStore(db walletdb.DB) (*Store, error) {
 		if err := checkVersion(v); err != nil {
 			return err
 		}
-		for _, name := range [][]byte{ownersBucket, regsBucket, dissolvedBucket} {
+		for _, name := range [][]byte{ownersBucket, regsBucket, dissolvedBucket, trackedBucket, walletBucket} {
 			if _, err := b.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -103,10 +113,10 @@ func NewStore(db walletdb.DB) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-// Cursor is how far discovery has scanned: a block rescanDepth below the tip it
-// scanned to, so that a reorg of that depth leaves it in the chain. Hash is the
-// double sha256 of the header at Height, a fingerprint that is only compared
-// with itself and need not be the chain's block id.
+// Cursor is how far Discover has read the history of the shared collateral
+// script: the tip it read to. It is empty until a Discover has finished. Hash
+// is the double sha256 of the header at Height, a fingerprint that is only
+// compared with itself and need not be the chain's block id.
 type Cursor struct {
 	Height int32
 	Hash   chainhash.Hash
@@ -123,11 +133,16 @@ type Registration struct {
 }
 
 // Spend is the proven spend of a registered collateral: the height of the
-// block that holds it, that block's fingerprint and its transaction id.
+// block that holds it, that block's fingerprint and its transaction id. Tx is
+// the raw transaction, so a spend whose block a reorg undoes can be proven
+// again by the block it is in next: the refund scripts that find a dissolution
+// do not show one the wallet's own actor made without paying itself. It may be
+// empty, and then there is nothing to prove again.
 type Spend struct {
 	Height int32
 	Block  chainhash.Hash
 	TxID   chainhash.Hash
+	Tx     []byte
 }
 
 // Snapshot is everything in the store.
@@ -135,11 +150,18 @@ type Snapshot struct {
 	// NextOwner is the next owner index to hand out.
 	NextOwner uint32
 	// OwnerKeyIDs maps an owner key id to its index.
-	OwnerKeyIDs   map[[protx.KeyIDSize]byte]uint32
-	Cursor        Cursor
+	OwnerKeyIDs map[[protx.KeyIDSize]byte]uint32
+	Cursor      Cursor
+	// TxRead is the height the wallet's transactions have been given to Track
+	// through, or 0 if none have.
+	TxRead        int32
 	Registrations map[chainhash.Hash]Registration
 	// Dissolutions are by the proTxHash of a stored registration.
 	Dissolutions map[chainhash.Hash]Spend
+	// Tracked are the raw transactions to prove, by transaction id.
+	Tracked map[chainhash.Hash][]byte
+	// FromWallet are the tracked ones the wallet had.
+	FromWallet map[chainhash.Hash]struct{}
 }
 
 // Update is a change to the store, applied together or not at all.
@@ -168,8 +190,21 @@ type Update struct {
 	// counter, which only grow.
 	Drop             []chainhash.Hash
 	DropDissolutions []chainhash.Hash
-	// Cursor, if not nil, replaces the scan cursor.
+	// Track puts raw transactions to prove: each must be a valid shared
+	// registration or a provider dissolution. Untrack removes tracked ones by
+	// transaction id. A registration saved or a dissolution saved in the same
+	// Update is no longer tracked, and Track is applied after Drop, so a
+	// registration a reorg dropped can be put back to be proven again.
+	Track   [][]byte
+	Untrack []chainhash.Hash
+	// Wallet marks tracked transactions as the wallet's own, which it may
+	// stop tracking once the wallet no longer has them.
+	Wallet []chainhash.Hash
+	// Cursor, if not nil, replaces the discovery cursor.
 	Cursor *Cursor
+	// TxRead, if not nil, replaces the height the wallet's transactions have
+	// been read through.
+	TxRead *int32
 }
 
 func nextOwner(b walletdb.ReadBucket) (uint32, error) {
@@ -244,6 +279,32 @@ func decodeRegistration(raw []byte, height int32) (*SharedMN, error) {
 	return RegistrationMN(tx, height)
 }
 
+// trackable checks that raw is a transaction worth proving, a shared
+// registration or a provider dissolution, and returns its id. Whether it is the
+// wallet's is for the caller to say: the store only holds transactions of a
+// kind that a masternode can be built from, so it cannot be filled with others.
+func trackable(raw []byte) (chainhash.Hash, error) {
+	tx, err := decodeTx(raw)
+	if err != nil {
+		return chainhash.Hash{}, fmt.Errorf("tracked transaction: %w", err)
+	}
+	switch tx.Type {
+	case txTypeProReg:
+		// The height only has to be positive: it is not known yet.
+		if _, err := RegistrationMN(tx, 1); err != nil {
+			return chainhash.Hash{}, err
+		}
+	case txTypeProDis:
+		var pd protx.ProDisTx
+		if err := protx.Parse(tx.ExtraPayload, &pd); err != nil {
+			return chainhash.Hash{}, fmt.Errorf("%w: payload: %w", ErrInvalidDissolution, err)
+		}
+	default:
+		return chainhash.Hash{}, fmt.Errorf("tracked transaction: type %d is not a shared registration or dissolution", tx.Type)
+	}
+	return tx.TxHash(), nil
+}
+
 // Save applies u. A registration that is not a valid shared registration fails
 // the whole update, so the store holds only valid ones.
 func (s *Store) Save(u Update) error {
@@ -259,13 +320,35 @@ func (s *Store) Save(u Update) error {
 			shareOwners[m.Shares[j].KeyIDOwner] = struct{}{}
 		}
 	}
+	for h, sp := range u.Dissolutions {
+		if len(sp.Tx) == 0 {
+			continue
+		}
+		id, err := trackable(sp.Tx)
+		if err != nil {
+			return fmt.Errorf("dissolution of %s: %w", h, err)
+		}
+		if id != sp.TxID {
+			return fmt.Errorf("dissolution of %s: transaction is %s, not %s", h, id, sp.TxID)
+		}
+	}
+	tracked := make([]chainhash.Hash, len(u.Track))
+	for i, raw := range u.Track {
+		id, err := trackable(raw)
+		if err != nil {
+			return err
+		}
+		tracked[i] = id
+	}
 	return walletdb.Update(s.db, func(tx walletdb.ReadWriteTx) error {
 		b := tx.ReadWriteBucket(storeBucket)
 		if b == nil {
 			return errors.New("masternode store is missing")
 		}
 		owners := b.NestedReadWriteBucket(ownersBucket)
-		if owners == nil || b.NestedReadWriteBucket(regsBucket) == nil || b.NestedReadWriteBucket(dissolvedBucket) == nil {
+		trk := b.NestedReadWriteBucket(trackedBucket)
+		wl := b.NestedReadWriteBucket(walletBucket)
+		if owners == nil || trk == nil || wl == nil || b.NestedReadWriteBucket(regsBucket) == nil || b.NestedReadWriteBucket(dissolvedBucket) == nil {
 			return errors.New("masternode store is missing a bucket")
 		}
 		for idx, id := range u.OwnerKeyIDs {
@@ -317,8 +400,39 @@ func (s *Store) Save(u Update) error {
 				return err
 			}
 		}
+		untrack := func(h []byte) error {
+			if err := wl.Delete(h); err != nil {
+				return err
+			}
+			return trk.Delete(h)
+		}
+		for _, h := range u.Untrack {
+			if err := untrack(h[:]); err != nil {
+				return err
+			}
+		}
+		for i, raw := range u.Track {
+			if err := trk.Put(tracked[i][:], raw); err != nil {
+				return err
+			}
+			// A transaction put back is no longer the wallet's to drop.
+			if err := wl.Delete(tracked[i][:]); err != nil {
+				return err
+			}
+		}
+		for _, h := range u.Wallet {
+			if trk.Get(h[:]) == nil {
+				return errors.New("wallet mark of a transaction that is not tracked")
+			}
+			if err := wl.Put(h[:], []byte{1}); err != nil {
+				return err
+			}
+		}
 		for i, r := range u.Registrations {
 			if err := regs.Put(hashes[i][:], regValue(r)); err != nil {
+				return err
+			}
+			if err := untrack(hashes[i][:]); err != nil {
 				return err
 			}
 		}
@@ -326,10 +440,14 @@ func (s *Store) Save(u Update) error {
 			if regs.Get(h[:]) == nil {
 				return errors.New("dissolution of an unknown registration")
 			}
-			v := make([]byte, 4, 68)
+			v := make([]byte, 4, 68+len(sp.Tx))
 			binary.BigEndian.PutUint32(v, uint32(sp.Height))
 			v = append(v, sp.Block[:]...)
-			if err := dis.Put(h[:], append(v, sp.TxID[:]...)); err != nil {
+			v = append(v, sp.TxID[:]...)
+			if err := dis.Put(h[:], append(v, sp.Tx...)); err != nil {
+				return err
+			}
+			if err := untrack(sp.TxID[:]); err != nil {
 				return err
 			}
 		}
@@ -337,6 +455,13 @@ func (s *Store) Save(u Update) error {
 			v := make([]byte, 4, 36)
 			binary.BigEndian.PutUint32(v, uint32(u.Cursor.Height))
 			if err := b.Put(cursorKey, append(v, u.Cursor.Hash[:]...)); err != nil {
+				return err
+			}
+		}
+		if u.TxRead != nil {
+			v := make([]byte, 4)
+			binary.BigEndian.PutUint32(v, uint32(*u.TxRead))
+			if err := b.Put(txReadKey, v); err != nil {
 				return err
 			}
 		}
@@ -351,6 +476,8 @@ func (s *Store) Load() (Snapshot, error) {
 		OwnerKeyIDs:   make(map[[protx.KeyIDSize]byte]uint32),
 		Registrations: make(map[chainhash.Hash]Registration),
 		Dissolutions:  make(map[chainhash.Hash]Spend),
+		Tracked:       make(map[chainhash.Hash][]byte),
+		FromWallet:    make(map[chainhash.Hash]struct{}),
 	}
 	err := walletdb.View(s.db, func(tx walletdb.ReadTx) error {
 		b := tx.ReadBucket(storeBucket)
@@ -364,7 +491,7 @@ func (s *Store) Load() (Snapshot, error) {
 		if err := checkVersion(v); err != nil {
 			return err
 		}
-		for _, name := range [][]byte{ownersBucket, regsBucket, dissolvedBucket} {
+		for _, name := range [][]byte{ownersBucket, regsBucket, dissolvedBucket, trackedBucket, walletBucket} {
 			if b.NestedReadBucket(name) == nil {
 				return errors.New("masternode store is missing a bucket")
 			}
@@ -378,6 +505,12 @@ func (s *Store) Load() (Snapshot, error) {
 			}
 			snap.Cursor.Height = int32(binary.BigEndian.Uint32(v))
 			copy(snap.Cursor.Hash[:], v[4:])
+		}
+		if v := b.Get(txReadKey); v != nil {
+			if len(v) != 4 {
+				return fmt.Errorf("transaction height is %d bytes", len(v))
+			}
+			snap.TxRead = int32(binary.BigEndian.Uint32(v))
 		}
 		err = b.NestedReadBucket(ownersBucket).ForEach(func(k, v []byte) error {
 			if len(k) != 4 || len(v) != protx.KeyIDSize {
@@ -411,8 +544,32 @@ func (s *Store) Load() (Snapshot, error) {
 		if err != nil {
 			return err
 		}
+		err = b.NestedReadBucket(trackedBucket).ForEach(func(k, v []byte) error {
+			if len(k) != chainhash.HashSize || len(v) == 0 {
+				return errors.New("malformed tracked record")
+			}
+			var h chainhash.Hash
+			copy(h[:], k)
+			snap.Tracked[h] = bytes.Clone(v)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		err = b.NestedReadBucket(walletBucket).ForEach(func(k, v []byte) error {
+			if len(k) != chainhash.HashSize {
+				return errors.New("malformed wallet mark")
+			}
+			var h chainhash.Hash
+			copy(h[:], k)
+			snap.FromWallet[h] = struct{}{}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 		return b.NestedReadBucket(dissolvedBucket).ForEach(func(k, v []byte) error {
-			if len(k) != chainhash.HashSize || len(v) != 68 {
+			if len(k) != chainhash.HashSize || len(v) < 68 {
 				return errors.New("malformed dissolution record")
 			}
 			var h chainhash.Hash
@@ -422,7 +579,10 @@ func (s *Store) Load() (Snapshot, error) {
 			}
 			sp := Spend{Height: int32(binary.BigEndian.Uint32(v))}
 			copy(sp.Block[:], v[4:36])
-			copy(sp.TxID[:], v[36:])
+			copy(sp.TxID[:], v[36:68])
+			if len(v) > 68 {
+				sp.Tx = bytes.Clone(v[68:])
+			}
 			snap.Dissolutions[h] = sp
 			return nil
 		})
