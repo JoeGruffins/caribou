@@ -20,6 +20,14 @@ const (
 	// DefaultFeeDrops is used when the network fee cannot be queried.
 	DefaultFeeDrops = 12
 
+	// MaxFeeDrops (0.1 XRP) is the most a transaction pays in fee. The fee
+	// is the server's open_ledger_fee, which the network burns in full, so
+	// without a limit a broken or hostile server could make a send burn the
+	// balance. The fee is normally 10 to 12 drops, and even heavy load
+	// rarely pushes the open-ledger fee near this. A transaction priced
+	// below the open-ledger fee can still wait in the transaction queue.
+	MaxFeeDrops = 100_000
+
 	// MaxBlockInterval is the maximum seconds since the last validated ledger
 	// before the wallet is considered out of sync.
 	MaxBlockInterval = 30

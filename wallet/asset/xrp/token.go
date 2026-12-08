@@ -470,10 +470,7 @@ func (w *TokenWallet) EstablishTrustline() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("error querying fee: %w", err)
 	}
-	fee := feeInfo.feeDrops()
-	if fee == 0 {
-		fee = DefaultFeeDrops
-	}
+	fee := w.parent.networkFee(feeInfo)
 	lastLedgerSeq := uint32(feeInfo.LedgerCurrentIndex + lastLedgerWindow)
 
 	// balance(true) also refreshes the parent's cached account state, which
@@ -697,10 +694,7 @@ func (w *TokenWallet) Send(address string, value, _ uint64) (asset.Coin, error) 
 	if err != nil {
 		return nil, fmt.Errorf("error querying fee: %w", err)
 	}
-	fee := feeInfo.feeDrops()
-	if fee == 0 {
-		fee = DefaultFeeDrops
-	}
+	fee := w.parent.networkFee(feeInfo)
 	lastLedgerSeq := uint32(feeInfo.LedgerCurrentIndex + lastLedgerWindow)
 
 	// Token payments are still funded in native XRP, so the parent account
