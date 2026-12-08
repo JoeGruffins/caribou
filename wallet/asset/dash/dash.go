@@ -42,6 +42,11 @@ var (
 		UnitInfo:         UnitInfo,
 		AvailableWallets: availableWallets,
 		BlockchainClass:  asset.BlockchainClassUTXO,
+		// Dash relays at 1 duff/byte and its blocks are rarely full, so a
+		// rate a thousand times that only comes from a broken or hostile fee
+		// source. Fee rates above it are not used and sends at one are
+		// refused.
+		MaxFeeRate: 1_000,
 		Network: &asset.Network{
 			ID:            BipID,
 			NativeAssetID: BipID,

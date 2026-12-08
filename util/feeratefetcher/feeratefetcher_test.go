@@ -32,7 +32,7 @@ func TestComposite(t *testing.T) {
 	f := New([]*SourceConfig{
 		constSource("s1", 1, 4, &c1),
 		constSource("s2", 1, 6, &c2),
-	}, util.Disabled)
+	}, 0, util.Disabled)
 
 	if r := f.Rate(context.Background()); r != 5 {
 		t.Fatalf("expected composite 5, got %d", r)
@@ -52,7 +52,7 @@ func TestPrefersHigherRank(t *testing.T) {
 	f := New([]*SourceConfig{
 		constSource("hi", 1, 3, &hi),
 		constSource("lo", 2, 9, &lo),
-	}, util.Disabled)
+	}, 0, util.Disabled)
 
 	if r := f.Rate(context.Background()); r != 3 {
 		t.Fatalf("expected 3 from rank-1 source, got %d", r)
@@ -73,7 +73,7 @@ func TestRankFallback(t *testing.T) {
 		},
 	}
 	var lo int
-	f := New([]*SourceConfig{failing, constSource("lo", 2, 9, &lo)}, util.Disabled)
+	f := New([]*SourceConfig{failing, constSource("lo", 2, 9, &lo)}, 0, util.Disabled)
 
 	if r := f.Rate(context.Background()); r != 9 {
 		t.Fatalf("expected fallback rate 9, got %d", r)
@@ -86,7 +86,7 @@ func TestRankFallback(t *testing.T) {
 func TestZeroRateIsFailure(t *testing.T) {
 	// A source returning a zero rate is treated as having no data.
 	var c int
-	f := New([]*SourceConfig{constSource("z", 1, 0, &c)}, util.Disabled)
+	f := New([]*SourceConfig{constSource("z", 1, 0, &c)}, 0, util.Disabled)
 
 	if r := f.Rate(context.Background()); r != 0 {
 		t.Fatalf("expected 0 from zero-rate source, got %d", r)
@@ -105,7 +105,7 @@ func TestErrorBackoff(t *testing.T) {
 			return 0, time.Hour, errors.New("boom")
 		},
 	}
-	f := New([]*SourceConfig{src}, util.Disabled)
+	f := New([]*SourceConfig{src}, 0, util.Disabled)
 
 	f.Rate(context.Background())
 	f.Rate(context.Background())
@@ -130,7 +130,7 @@ func TestCanceledContextDoesNotBackOff(t *testing.T) {
 			return 7, 0, nil
 		},
 	}
-	f := New([]*SourceConfig{src}, util.Disabled)
+	f := New([]*SourceConfig{src}, 0, util.Disabled)
 
 	if r := f.Rate(context.Background()); r != 0 {
 		t.Fatalf("expected no rate from the canceled fetch, got %d", r)
@@ -188,7 +188,7 @@ func TestConcurrentCallerDoesNotBlock(t *testing.T) {
 			return 9, 0, nil
 		},
 	}
-	f := New([]*SourceConfig{slow}, util.Disabled)
+	f := New([]*SourceConfig{slow}, 0, util.Disabled)
 
 	if r := f.Rate(context.Background()); r != 7 { // populate the cache
 		t.Fatalf("expected 7 from the priming refresh, got %d", r)
@@ -226,7 +226,7 @@ func TestColdCacheWaitsForRefresh(t *testing.T) {
 			return 7, 0, nil
 		},
 	}
-	f := New([]*SourceConfig{slow}, util.Disabled)
+	f := New([]*SourceConfig{slow}, 0, util.Disabled)
 
 	rateA := make(chan uint64, 1)
 	go func() { rateA <- f.Rate(context.Background()) }() // caller A refreshes
@@ -246,5 +246,33 @@ func TestColdCacheWaitsForRefresh(t *testing.T) {
 	}
 	if r := <-rateB; r != 7 {
 		t.Fatalf("waiting caller got %d, want 7", r)
+	}
+}
+
+func TestMaxRate(t *testing.T) {
+	// A source above the maximum is not used, and the next group is
+	// consulted as if it had failed.
+	var hi, lo int
+	f := New([]*SourceConfig{
+		constSource("hi", 1, 5_000, &hi),
+		constSource("lo", 2, 7, &lo),
+	}, 1_000, util.Disabled)
+	if r := f.Rate(context.Background()); r != 7 {
+		t.Fatalf("expected 7 from the rank-2 source, got %d", r)
+	}
+	if lo != 1 {
+		t.Fatalf("expected the rank-2 source to be queried once, got %d", lo)
+	}
+
+	// With every source above the maximum there is no rate.
+	f = New([]*SourceConfig{constSource("hi", 1, 5_000, &hi)}, 1_000, util.Disabled)
+	if r := f.Rate(context.Background()); r != 0 {
+		t.Fatalf("expected no rate, got %d", r)
+	}
+
+	// A rate at the maximum is used.
+	f = New([]*SourceConfig{constSource("at", 1, 1_000, &hi)}, 1_000, util.Disabled)
+	if r := f.Rate(context.Background()); r != 1_000 {
+		t.Fatalf("expected 1000, got %d", r)
 	}
 }

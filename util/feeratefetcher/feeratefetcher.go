@@ -10,6 +10,12 @@
 // consulted when every source in the higher-ranked groups is errored or
 // expired.
 //
+// A Fetcher made with a maximum rate treats a source that reports more than
+// that rate like one that failed: its rate is not used, and lower-ranked groups
+// are consulted as they would be if it had errored. A rate that far above the
+// fee market can only come from a broken or hostile source, and using it would
+// burn the sender's funds.
+//
 // Unlike a background poller, the fetcher refreshes lazily: sources are only
 // queried when Rate is called and the cached data is stale, and only for as
 // many rank groups as are needed to produce a value. This suits a wallet's
@@ -64,6 +70,9 @@ const (
 type source struct {
 	*SourceConfig
 	log util.Logger
+	// maxRate is the highest rate accepted from the source, or zero for no
+	// limit.
+	maxRate uint64
 
 	mtx       sync.Mutex
 	rate      uint64
@@ -108,6 +117,9 @@ func (s *source) update(ctx context.Context) {
 		s.failUntil = time.Now().Add(max(minErrorDelay, errDelay))
 	case rate == 0:
 		s.log.Meter("zero-rate", time.Minute*30).Errorf("Fee rate of zero")
+		s.failUntil = time.Now().Add(minErrorDelay)
+	case s.maxRate > 0 && rate > s.maxRate:
+		s.log.Meter("above-max", time.Minute*30).Errorf("Fee rate %d is above the maximum of %d", rate, s.maxRate)
 		s.failUntil = time.Now().Add(minErrorDelay)
 	default:
 		s.failUntil = time.Time{}
@@ -167,20 +179,21 @@ type Fetcher struct {
 	refreshMtx sync.Mutex
 }
 
-// New creates a Fetcher for the provided sources.
-func New(sources []*SourceConfig, log util.Logger) *Fetcher {
+// New creates a Fetcher for the provided sources. A source rate above maxRate
+// is not used. A maxRate of zero sets no limit.
+func New(sources []*SourceConfig, maxRate uint64, log util.Logger) *Fetcher {
 	return &Fetcher{
 		log:    log,
-		groups: groupSources(sources, log),
+		groups: groupSources(sources, maxRate, log),
 	}
 }
 
 // groupSources partitions sources into rank groups ordered by ascending Rank.
-func groupSources(sources []*SourceConfig, log util.Logger) [][]*source {
+func groupSources(sources []*SourceConfig, maxRate uint64, log util.Logger) [][]*source {
 	groups := make([][]*source, 0)
 next:
 	for _, cfg := range sources {
-		src := &source{SourceConfig: cfg, log: log.SubLogger(cfg.Name)}
+		src := &source{SourceConfig: cfg, log: log.SubLogger(cfg.Name), maxRate: maxRate}
 		for i, group := range groups {
 			if group[0].Rank == src.Rank {
 				groups[i] = append(group, src)
