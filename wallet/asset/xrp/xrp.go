@@ -883,12 +883,7 @@ func (w *xrpWallet) send(address string, value uint64, destTag *uint32) (asset.C
 	if err != nil {
 		return nil, fmt.Errorf("error querying fee: %w", err)
 	}
-	fee := feeInfo.feeDrops()
-	if fee == 0 {
-		w.log.Warnf("fee RPC returned unparseable open_ledger_fee=%q; using default %d drops",
-			feeInfo.Drops.OpenLedgerFee, DefaultFeeDrops)
-		fee = DefaultFeeDrops
-	}
+	fee := w.networkFee(feeInfo)
 	lastLedgerSeq := uint32(feeInfo.LedgerCurrentIndex + lastLedgerWindow)
 
 	// Keep the balance snapshot authoritative for this process through submit.
@@ -1065,9 +1060,25 @@ func (w *xrpWallet) StandardSendFee(_ uint64) uint64 {
 	if err != nil {
 		return DefaultFeeDrops
 	}
+	return w.networkFee(fr)
+}
+
+// networkFee returns the fee in drops for a transaction priced from fr: its
+// open_ledger_fee, DefaultFeeDrops if that can't be read, or MaxFeeDrops if it
+// is higher.
+func (w *xrpWallet) networkFee(fr *feeResult) uint64 {
 	fee := fr.feeDrops()
-	if fee == 0 {
+	switch {
+	case fee == 0:
+		w.log.Meter("fee-unparseable", 30*time.Minute).Warnf(
+			"fee RPC returned unparseable open_ledger_fee=%q; using default %d drops",
+			fr.Drops.OpenLedgerFee, DefaultFeeDrops)
 		return DefaultFeeDrops
+	case fee > MaxFeeDrops:
+		w.log.Meter("fee-above-max", 30*time.Minute).Warnf(
+			"fee RPC returned open_ledger_fee=%d drops, above the maximum; using %d drops",
+			fee, MaxFeeDrops)
+		return MaxFeeDrops
 	}
 	return fee
 }

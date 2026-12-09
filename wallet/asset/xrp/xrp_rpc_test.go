@@ -6,6 +6,7 @@ package xrp
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1522,5 +1523,89 @@ func TestFeeDropsSentinel(t *testing.T) {
 	fr.Drops.OpenLedgerFee = "250"
 	if got := fr.feeDrops(); got != 250 {
 		t.Errorf("feeDrops(250) = %d, want 250", got)
+	}
+}
+
+// TestNetworkFee checks the fee a transaction is priced at: the server's
+// open_ledger_fee, the default when it can't be read, and MaxFeeDrops when it
+// is higher.
+func TestNetworkFee(t *testing.T) {
+	w := &xrpWallet{log: util.Disabled}
+	for _, tt := range []struct {
+		openLedgerFee string
+		want          uint64
+	}{
+		{"12", 12},
+		{"notanumber", DefaultFeeDrops},
+		{"0", DefaultFeeDrops},
+		{strconv.Itoa(MaxFeeDrops), MaxFeeDrops},
+		{strconv.Itoa(MaxFeeDrops + 1), MaxFeeDrops},
+		{"500000000", MaxFeeDrops},
+	} {
+		fr := &feeResult{}
+		fr.Drops.OpenLedgerFee = tt.openLedgerFee
+		if got := w.networkFee(fr); got != tt.want {
+			t.Errorf("networkFee(%q) = %d, want %d", tt.openLedgerFee, got, tt.want)
+		}
+	}
+}
+
+// TestSendCapsFee checks that a send signs a fee of MaxFeeDrops when the
+// server reports an open-ledger fee far above it, so a hostile server can't
+// make the send burn the balance.
+func TestSendCapsFee(t *testing.T) {
+	const destAddr = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"
+	privKeyBytes := make([]byte, 32)
+	privKeyBytes[31] = 1
+	privKey, pubKey := btcec.PrivKeyFromBytes(privKeyBytes)
+
+	m := newMockRippled(t)
+	m.handle("account_info", func(_ json.RawMessage) (any, *rpcError) {
+		return accountInfoResponse("100000000", 0, 0), nil
+	})
+	// 500 XRP, five times the balance.
+	m.handle("fee", feeHandler("500000000"))
+	var submittedBlob string
+	m.handle("submit", func(params json.RawMessage) (any, *rpcError) {
+		var p struct {
+			TxBlob string `json:"tx_blob"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			t.Fatalf("decode submit params: %v", err)
+		}
+		submittedBlob = p.TxBlob
+		return map[string]any{
+			"status":                "success",
+			"engine_result":         "tesSUCCESS",
+			"engine_result_message": "The transaction was applied.",
+			"tx_json":               map[string]any{},
+		}, nil
+	})
+
+	w := &xrpWallet{
+		address:     pubKeyToAddress(pubKey),
+		pubKey:      pubKey,
+		privKey:     privKey,
+		rpc:         m.rpcClient(),
+		log:         util.Disabled,
+		baseReserve: BaseReserveDrops,
+		ctx:         context.Background(),
+	}
+	w.running.Store(true)
+
+	if _, err := w.Send(destAddr, 1_000_000, 0); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	blob, err := hex.DecodeString(submittedBlob)
+	if err != nil {
+		t.Fatalf("decode submitted tx_blob: %v", err)
+	}
+	// The Fee field (type code 6, field code 8) holds a native amount: the
+	// drops with the positive bit (0x40 in the top byte) set.
+	fee := make([]byte, 9)
+	fee[0] = 0x68
+	binary.BigEndian.PutUint64(fee[1:], 0x4000000000000000|MaxFeeDrops)
+	if !bytes.Contains(blob, fee) {
+		t.Errorf("submitted tx_blob does not carry a fee of %d drops", MaxFeeDrops)
 	}
 }
