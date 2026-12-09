@@ -33,7 +33,10 @@ type Crypter interface {
 
 const (
 	// defaultTime is the default time parameter for argon2id key derivation.
-	defaultTime = 1
+	// With defaultMem it is the second recommended option of RFC 9106. A
+	// Crypter made with an earlier, lower default still deserializes with the
+	// parameters it was made with.
+	defaultTime = 3
 	// defaultMem is the default memory parameter for argon2id key derivation.
 	defaultMem = 64 * 1024
 	// KeySize is the size of the encryption key.
