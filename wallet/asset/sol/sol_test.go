@@ -39,6 +39,16 @@ type mockRPC struct {
 	sendTxFunc       func(txB []byte) (string, error)
 	balanceFunc      func() (uint64, error)
 	feeForMsgFunc    func(msg []byte) (uint64, error)
+	accountInfoFunc  func(addr string) (*accountInfo, error)
+}
+
+// getAccountInfo reports no account by default, which a token send treats as
+// a wallet address.
+func (m *mockRPC) getAccountInfo(_ context.Context, addr string) (*accountInfo, error) {
+	if m.accountInfoFunc != nil {
+		return m.accountInfoFunc(addr)
+	}
+	return nil, nil
 }
 
 func (m *mockRPC) getSignaturesForAddress(_ context.Context, _ string, before, until *string, limit int) ([]signatureInfo, error) {

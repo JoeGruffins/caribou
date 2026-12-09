@@ -42,6 +42,14 @@ type rpcI interface {
 	getSignaturesForAddress(ctx context.Context, addr string, before, until *string, limit int) ([]signatureInfo, error)
 	getSignatureStatuses(ctx context.Context, sigs []string) ([]*signatureStatus, error)
 	getTokenAccountBalance(ctx context.Context, addr string) (amount uint64, exists bool, err error)
+	getAccountInfo(ctx context.Context, addr string) (*accountInfo, error)
+}
+
+// accountInfo is the part of an on-chain account a token send needs to know
+// what an address is: the program that owns the account and its data.
+type accountInfo struct {
+	Owner string
+	Data  []byte
 }
 
 type rpcClient struct {
@@ -177,6 +185,35 @@ func (c *rpcClient) getTokenAccountBalance(ctx context.Context, addr string) (am
 		return 0, false, fmt.Errorf("getTokenAccountBalance: invalid amount %q: %w", resp.Value.Amount, err)
 	}
 	return amount, true, nil
+}
+
+// getAccountInfo returns the account at addr, or nil if no account exists
+// there.
+func (c *rpcClient) getAccountInfo(ctx context.Context, addr string) (*accountInfo, error) {
+	var resp struct {
+		Value *struct {
+			Owner string   `json:"owner"`
+			Data  []string `json:"data"`
+		} `json:"value"`
+	}
+	err := c.call(ctx, "getAccountInfo", []any{addr, map[string]any{
+		"commitment": "confirmed",
+		"encoding":   "base64",
+	}}, &resp)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Value == nil {
+		return nil, nil
+	}
+	if len(resp.Value.Data) != 2 || resp.Value.Data[1] != "base64" {
+		return nil, fmt.Errorf("getAccountInfo: unexpected data encoding")
+	}
+	data, err := base64.StdEncoding.DecodeString(resp.Value.Data[0])
+	if err != nil {
+		return nil, fmt.Errorf("getAccountInfo: invalid data: %w", err)
+	}
+	return &accountInfo{Owner: resp.Value.Owner, Data: data}, nil
 }
 
 func (c *rpcClient) getMinimumBalanceForRentExemption(ctx context.Context, size uint64) (uint64, error) {

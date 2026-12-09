@@ -4,6 +4,7 @@
 package sol
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -476,9 +477,81 @@ func (w *TokenWallet) OwnsDepositAddress(address string) (bool, error) {
 }
 
 func (w *TokenWallet) ValidateAddress(address string) bool {
-	// Callers supply the recipient's main wallet address, not their ATA; the
-	// destination ATA is derived from it and the mint.
+	// Only the form is checked here. Whether the address is a wallet, a token
+	// account of this mint or an account a send must refuse needs the chain,
+	// which EstimateSendTxFee and Send read.
 	return w.parent.ValidateAddress(address)
+}
+
+const (
+	// token2022ProgramID owns Token-2022 mints and token accounts. This wallet
+	// only sends classic SPL tokens, so any of its accounts is refused as a
+	// destination.
+	token2022ProgramID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+
+	// The token program's account layouts read below: a token account is
+	// splTokenAccountSize bytes with its mint first and its state at
+	// tokenAccountStateOffset, and a mint is splMintSize bytes.
+	splMintSize             = 82
+	tokenAccountStateOffset = 108
+	tokenAccountInitialized = 1
+)
+
+// errNotWalletAddress is returned for a destination that is an account of a
+// token program which this token can't be sent to.
+var errNotWalletAddress = errors.New("not a wallet address")
+
+// sendDestination decides which account a send of this token to address
+// credits, from info, the account at address (nil if there is none).
+//
+// A wallet address, which is any address the token programs don't own,
+// including one with no account yet, is paid at its associated token account,
+// which the send creates if needed. An initialized token account of this mint
+// is paid directly. Any other token program account, such as a mint or a token
+// account of another mint, is refused: an associated token account derived
+// from it would belong to an owner that can never sign, and the tokens sent to
+// it could never be moved.
+func (w *TokenWallet) sendDestination(address string, info *accountInfo) (dest [32]byte, direct bool, err error) {
+	addr := mustDecodePubKey(address)
+	if info == nil || (info.Owner != tokenProgramID && info.Owner != token2022ProgramID) {
+		dest, err = deriveATA(addr, w.mint)
+		if err != nil {
+			return dest, false, fmt.Errorf("deriveATA: %w", err)
+		}
+		return dest, false, nil
+	}
+	if info.Owner == token2022ProgramID {
+		return dest, false, fmt.Errorf("%w: %s is a Token-2022 account", errNotWalletAddress, address)
+	}
+	switch len(info.Data) {
+	case splMintSize:
+		return dest, false, fmt.Errorf("%w: %s is a token mint", errNotWalletAddress, address)
+	case splTokenAccountSize:
+		if !bytes.Equal(info.Data[:32], w.mint[:]) {
+			return dest, false, fmt.Errorf("%w: %s is a token account for a different token", errNotWalletAddress, address)
+		}
+		if info.Data[tokenAccountStateOffset] != tokenAccountInitialized {
+			return dest, false, fmt.Errorf("%w: %s is a token account that is frozen or not initialized", errNotWalletAddress, address)
+		}
+		return addr, true, nil
+	default:
+		return dest, false, fmt.Errorf("%w: %s is a token program account", errNotWalletAddress, address)
+	}
+}
+
+// sendInstructions builds the instructions of a send of value to dest. A
+// direct send to a token account is only the transfer. A send to an
+// associated token account first creates it for destOwner if it doesn't
+// exist.
+func (w *TokenWallet) sendInstructions(dest, destOwner [32]byte, direct bool, value uint64) []splInstruction {
+	transfer := transferCheckedInstruction(w.ata, w.mint, dest, w.owner, value, w.token.Decimals)
+	if direct {
+		return []splInstruction{transfer}
+	}
+	return []splInstruction{
+		createAssociatedTokenAccountIdempotentInstruction(w.owner, dest, destOwner, w.mint),
+		transfer,
+	}
 }
 
 func (w *TokenWallet) SyncStatus() (*asset.SyncStatus, error) {
@@ -517,8 +590,8 @@ func (w *TokenWallet) EstimateSendTxFee(address string, value, _ uint64, _, maxW
 		return 0, false, fmt.Errorf("deriveATA: %w", err)
 	}
 
-	// These four RPC queries are mutually independent (none consumes another's
-	// result), so fetch them concurrently instead of paying four sequential
+	// These RPC queries are mutually independent (none consumes another's
+	// result), so fetch them concurrently instead of paying sequential
 	// round-trips on every debounced keystroke — mirrors Send's fetch below.
 	var (
 		wg            sync.WaitGroup
@@ -526,6 +599,8 @@ func (w *TokenWallet) EstimateSendTxFee(address string, value, _ uint64, _, maxW
 		balanceErr    error
 		destATAExists = true
 		destATAErr    error
+		destInfo      *accountInfo
+		destInfoErr   error
 		blockhash     string
 		blockhashErr  error
 		solBalance    uint64
@@ -545,10 +620,14 @@ func (w *TokenWallet) EstimateSendTxFee(address string, value, _ uint64, _, maxW
 		solBalance, solBalanceErr = rpc.getBalance(ctx, w.parent.address)
 	}()
 	if valid {
-		wg.Add(1)
+		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			_, destATAExists, destATAErr = rpc.getTokenAccountBalance(ctx, base58.Encode(destATA[:]))
+		}()
+		go func() {
+			defer wg.Done()
+			destInfo, destInfoErr = rpc.getAccountInfo(ctx, address)
 		}()
 	}
 	wg.Wait()
@@ -568,6 +647,16 @@ func (w *TokenWallet) EstimateSendTxFee(address string, value, _ uint64, _, maxW
 	if solBalanceErr != nil {
 		return 0, false, fmt.Errorf("getBalance: %w", solBalanceErr)
 	}
+	if destInfoErr != nil {
+		return 0, false, fmt.Errorf("getAccountInfo: %w", destInfoErr)
+	}
+
+	dest, direct := destATA, false
+	if valid {
+		if dest, direct, err = w.sendDestination(address, destInfo); err != nil {
+			return 0, false, err
+		}
+	}
 
 	bhBytes := base58.Decode(blockhash)
 	if len(bhBytes) != 32 {
@@ -576,18 +665,14 @@ func (w *TokenWallet) EstimateSendTxFee(address string, value, _ uint64, _, maxW
 	var bh [32]byte
 	copy(bh[:], bhBytes)
 
-	instrs := []splInstruction{
-		createAssociatedTokenAccountIdempotentInstruction(w.owner, destATA, destOwner, w.mint),
-		transferCheckedInstruction(w.ata, w.mint, destATA, w.owner, value, w.token.Decimals),
-	}
-	msg := compileSPLMessage(w.owner, instrs, bh)
+	msg := compileSPLMessage(w.owner, w.sendInstructions(dest, destOwner, direct, value), bh)
 
 	fee := w.StandardSendFee(0)
 	if liveFee, err := rpc.getFeeForMessage(ctx, msg); err == nil && liveFee > 0 {
 		fee = liveFee
 	}
 	required := fee
-	if !destATAExists {
+	if !direct && !destATAExists {
 		rent, err := w.parent.tokenAccountRent(ctx)
 		if err != nil {
 			return 0, false, fmt.Errorf("getMinimumBalanceForRentExemption: %w", err)
@@ -627,8 +712,8 @@ func (w *TokenWallet) Send(address string, value, _ uint64) (asset.Coin, error) 
 		return nil, fmt.Errorf("deriveATA: %w", err)
 	}
 
-	// The following four RPC queries are mutually independent (none consumes
-	// another's result), so fetch them concurrently instead of paying four
+	// The following RPC queries are mutually independent (none consumes
+	// another's result), so fetch them concurrently instead of paying
 	// sequential round-trips.
 	var (
 		wg                   sync.WaitGroup
@@ -636,6 +721,8 @@ func (w *TokenWallet) Send(address string, value, _ uint64) (asset.Coin, error) 
 		balanceErr           error
 		destATAExists        bool
 		destATAErr           error
+		destInfo             *accountInfo
+		destInfoErr          error
 		blockhash            string
 		lastValidBlockHeight uint64
 		blockhashErr         error
@@ -643,7 +730,7 @@ func (w *TokenWallet) Send(address string, value, _ uint64) (asset.Coin, error) 
 		solBalanceErr        error
 	)
 	ctx := w.parent.context()
-	wg.Add(4)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
 		balance, balanceErr = w.Balance()
@@ -651,6 +738,10 @@ func (w *TokenWallet) Send(address string, value, _ uint64) (asset.Coin, error) 
 	go func() {
 		defer wg.Done()
 		_, destATAExists, destATAErr = rpc.getTokenAccountBalance(ctx, base58.Encode(destATA[:]))
+	}()
+	go func() {
+		defer wg.Done()
+		destInfo, destInfoErr = rpc.getAccountInfo(ctx, address)
 	}()
 	go func() {
 		defer wg.Done()
@@ -677,6 +768,13 @@ func (w *TokenWallet) Send(address string, value, _ uint64) (asset.Coin, error) 
 	if solBalanceErr != nil {
 		return nil, fmt.Errorf("getBalance: %w", solBalanceErr)
 	}
+	if destInfoErr != nil {
+		return nil, fmt.Errorf("getAccountInfo: %w", destInfoErr)
+	}
+	dest, direct, err := w.sendDestination(address, destInfo)
+	if err != nil {
+		return nil, err
+	}
 
 	bhBytes := base58.Decode(blockhash)
 	if len(bhBytes) != 32 {
@@ -685,11 +783,7 @@ func (w *TokenWallet) Send(address string, value, _ uint64) (asset.Coin, error) 
 	var bh [32]byte
 	copy(bh[:], bhBytes)
 
-	instrs := []splInstruction{
-		createAssociatedTokenAccountIdempotentInstruction(w.owner, destATA, destOwner, w.mint),
-		transferCheckedInstruction(w.ata, w.mint, destATA, w.owner, value, w.token.Decimals),
-	}
-	msg := compileSPLMessage(w.owner, instrs, bh)
+	msg := compileSPLMessage(w.owner, w.sendInstructions(dest, destOwner, direct, value), bh)
 
 	// Native SOL must cover the tx fee, and possibly rent for a new
 	// destination ATA.
@@ -698,7 +792,7 @@ func (w *TokenWallet) Send(address string, value, _ uint64) (asset.Coin, error) 
 		fee = liveFee
 	}
 	required := fee
-	if !destATAExists {
+	if !direct && !destATAExists {
 		rent, err := w.parent.tokenAccountRent(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("getMinimumBalanceForRentExemption: %w", err)

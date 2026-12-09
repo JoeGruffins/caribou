@@ -1006,3 +1006,175 @@ func TestTokenWalletSyncHistoryEmitsBalanceChange(t *testing.T) {
 		t.Fatal("expected a BalanceChangeNote after storing a new tx")
 	}
 }
+
+// splTokenAccountData returns the data of a token program account holding mint
+// in the given state.
+func splTokenAccountData(mint [32]byte, state byte) []byte {
+	data := make([]byte, splTokenAccountSize)
+	copy(data, mint[:])
+	data[tokenAccountStateOffset] = state
+	return data
+}
+
+// TestTokenWalletSendDestination checks that a send to a token account of the
+// wallet's mint credits that account directly, that a wallet address is paid
+// at its associated token account, and that a send to any other token program
+// account is refused before anything is signed, since an associated token
+// account derived from it could never be spent from.
+func TestTokenWalletSendDestination(t *testing.T) {
+	recipientPub := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x06}, 32)).Public().(ed25519.PublicKey)
+	recipientAddr := base58.Encode(recipientPub)
+	var recipient [32]byte
+	copy(recipient[:], recipientPub)
+
+	usdc := mustDecodePubKey(TokenUSDC.NetMints[util.Mainnet])
+	otherMint := mustDecodePubKey(TokenUSDT.NetMints[util.Mainnet])
+	recipientATA, err := deriveATA(recipient, usdc)
+	if err != nil {
+		t.Fatalf("deriveATA: %v", err)
+	}
+	ataProgram := mustDecodePubKey(associatedTokenProgramID)
+	blockhash := base58.Encode(bytes.Repeat([]byte{0x08}, 32))
+
+	tests := []struct {
+		name string
+		info *accountInfo
+		// wantErr is true for a refused destination.
+		wantErr bool
+		// wantDirect is true when the transfer credits the address itself
+		// with no associated token account created.
+		wantDirect bool
+	}{
+		{name: "no account", info: nil},
+		{name: "system account", info: &accountInfo{Owner: systemProgramID}},
+		{name: "account of another program", info: &accountInfo{Owner: associatedTokenProgramID, Data: make([]byte, 40)}},
+		{name: "token account of the mint", info: &accountInfo{Owner: tokenProgramID, Data: splTokenAccountData(usdc, tokenAccountInitialized)}, wantDirect: true},
+		{name: "token account of another mint", info: &accountInfo{Owner: tokenProgramID, Data: splTokenAccountData(otherMint, tokenAccountInitialized)}, wantErr: true},
+		{name: "frozen token account", info: &accountInfo{Owner: tokenProgramID, Data: splTokenAccountData(usdc, 2)}, wantErr: true},
+		{name: "uninitialized token account", info: &accountInfo{Owner: tokenProgramID, Data: splTokenAccountData(usdc, 0)}, wantErr: true},
+		{name: "mint", info: &accountInfo{Owner: tokenProgramID, Data: make([]byte, splMintSize)}, wantErr: true},
+		{name: "token program multisig", info: &accountInfo{Owner: tokenProgramID, Data: make([]byte, 355)}, wantErr: true},
+		{name: "Token-2022 account", info: &accountInfo{Owner: token2022ProgramID, Data: splTokenAccountData(usdc, tokenAccountInitialized)}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var sentTxB, feeMsg []byte
+			rpc := &mockRPC{
+				accountInfoFunc: func(addr string) (*accountInfo, error) {
+					if addr != recipientAddr {
+						t.Errorf("getAccountInfo(%s), want the recipient address", addr)
+					}
+					return tt.info, nil
+				},
+				tokenBalanceFunc: func(addr string) (uint64, bool, error) { return 10_000_000, true, nil },
+				blockhashFunc:    func() (string, uint64, error) { return blockhash, 1000, nil },
+				balanceFunc:      func() (uint64, error) { return 1_000_000_000, nil },
+				feeForMsgFunc: func(msg []byte) (uint64, error) {
+					feeMsg = msg
+					return 5_000, nil
+				},
+				sendTxFunc: func(txB []byte) (string, error) {
+					sentTxB = txB
+					return "sig", nil
+				},
+			}
+			tw := newTestTokenWallet(t, rpc, &mockTxDB{})
+
+			_, _, estErr := tw.EstimateSendTxFee(recipientAddr, 1_000_000, 0, false, false)
+			_, sendErr := tw.Send(recipientAddr, 1_000_000, 0)
+			if tt.wantErr {
+				if !errors.Is(estErr, errNotWalletAddress) {
+					t.Errorf("EstimateSendTxFee error = %v, want errNotWalletAddress", estErr)
+				}
+				if !errors.Is(sendErr, errNotWalletAddress) {
+					t.Errorf("Send error = %v, want errNotWalletAddress", sendErr)
+				}
+				if sentTxB != nil {
+					t.Error("a transaction was submitted to a refused destination")
+				}
+				return
+			}
+			if estErr != nil {
+				t.Fatalf("EstimateSendTxFee: %v", estErr)
+			}
+			if sendErr != nil {
+				t.Fatalf("Send: %v", sendErr)
+			}
+			createsATA := bytes.Contains(feeMsg, ataProgram[:])
+			creditsATA := bytes.Contains(feeMsg, recipientATA[:])
+			if tt.wantDirect {
+				if createsATA || creditsATA {
+					t.Error("a direct send references the associated token account")
+				}
+				if !bytes.Contains(feeMsg, recipient[:]) {
+					t.Error("a direct send does not credit the token account")
+				}
+			} else if !createsATA || !creditsATA {
+				t.Error("a send to a wallet address does not credit its associated token account")
+			}
+		})
+	}
+}
+
+// TestTokenWalletEstimateDirectNoRent checks that a direct send to a token
+// account adds no rent, as nothing is created, even when the associated token
+// account of the address does not exist.
+func TestTokenWalletEstimateDirectNoRent(t *testing.T) {
+	recipientAddr := base58.Encode(bytes.Repeat([]byte{0x09}, 32))
+	usdc := mustDecodePubKey(TokenUSDC.NetMints[util.Mainnet])
+	blockhash := base58.Encode(bytes.Repeat([]byte{0x08}, 32))
+	tw := newTestTokenWallet(t, nil, &mockTxDB{})
+	rpc := &mockRPC{
+		accountInfoFunc: func(string) (*accountInfo, error) {
+			return &accountInfo{Owner: tokenProgramID, Data: splTokenAccountData(usdc, tokenAccountInitialized)}, nil
+		},
+		tokenBalanceFunc: func(addr string) (uint64, bool, error) {
+			if addr == tw.ataAddr {
+				return 10_000_000, true, nil
+			}
+			return 0, false, nil
+		},
+		rentFunc:      func(uint64) (uint64, error) { return 2_039_280, nil },
+		blockhashFunc: func() (string, uint64, error) { return blockhash, 1000, nil },
+		balanceFunc:   func() (uint64, error) { return 1_000_000_000, nil },
+		feeForMsgFunc: func([]byte) (uint64, error) { return 5_000, nil },
+	}
+	tw.parent.conn.Store(&conn{rpc: rpc, ctx: context.Background()})
+
+	fee, valid, err := tw.EstimateSendTxFee(recipientAddr, 1_000_000, 0, false, false)
+	if err != nil {
+		t.Fatalf("EstimateSendTxFee: %v", err)
+	}
+	if !valid {
+		t.Error("expected isValidAddress=true")
+	}
+	if fee != 5_000 {
+		t.Errorf("fee = %d, want 5000 with no rent", fee)
+	}
+}
+
+// TestTokenWalletSendAccountInfoError checks that a failed account lookup
+// stops the send rather than falling back to an associated token account.
+func TestTokenWalletSendAccountInfoError(t *testing.T) {
+	recipientAddr := base58.Encode(bytes.Repeat([]byte{0x09}, 32))
+	sent := false
+	rpc := &mockRPC{
+		accountInfoFunc:  func(string) (*accountInfo, error) { return nil, errors.New("rpc down") },
+		tokenBalanceFunc: func(string) (uint64, bool, error) { return 10_000_000, true, nil },
+		blockhashFunc: func() (string, uint64, error) {
+			return base58.Encode(bytes.Repeat([]byte{0x08}, 32)), 1000, nil
+		},
+		balanceFunc: func() (uint64, error) { return 1_000_000_000, nil },
+		sendTxFunc: func([]byte) (string, error) {
+			sent = true
+			return "sig", nil
+		},
+	}
+	tw := newTestTokenWallet(t, rpc, &mockTxDB{})
+	if _, err := tw.Send(recipientAddr, 1_000_000, 0); err == nil {
+		t.Fatal("expected an error when the destination can't be looked up")
+	}
+	if sent {
+		t.Fatal("a transaction was submitted without knowing the destination")
+	}
+}
