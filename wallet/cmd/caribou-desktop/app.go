@@ -360,13 +360,17 @@ func bindJSFunctions(w webview.WebView) {
 		return true
 	})
 
-	w.Bind("openUrl", func(url string) {
-		var err error
+	w.Bind("openUrl", func(rawURL string) {
+		u, err := externalURL(rawURL)
+		if err != nil {
+			log.Errorf("Not opening a link: %v", err)
+			return
+		}
 		switch runtime.GOOS {
 		case "linux":
-			err = exec.Command("xdg-open", url).Start()
+			err = exec.Command("xdg-open", u).Start()
 		case "windows":
-			err = exec.Command("rundll32", "url.dll", "FileProtocolHandler", url).Start()
+			err = exec.Command("rundll32", "url.dll", "FileProtocolHandler", u).Start()
 		}
 		if err != nil {
 			log.Errorf("unable to run URL handler: %s", err.Error())
@@ -379,7 +383,9 @@ func bindJSFunctions(w webview.WebView) {
 }
 
 func runWebview(url string, monitor uintptr) {
-	w := webview.New(true)
+	// The developer tools stay off: they would let anyone at the machine run
+	// script in the unlocked app. Debug the UI in a browser instead.
+	w := webview.New(false)
 	defer w.Destroy()
 	installEditMenu()
 	w.SetTitle(appTitle)
@@ -394,8 +400,9 @@ func runWebview(url string, monitor uintptr) {
 		width, height := limitedWindowWidthAndHeight(float64(C.display_width()), float64(C.display_height()))
 		w.SetSize(int(width), int(height), webview.HintNone)
 	}
-	w.Navigate(url)
+	w.Init(navigationGuard)
 	bindJSFunctions(w)
+	w.Navigate(url)
 	w.Run()
 }
 
