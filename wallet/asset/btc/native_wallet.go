@@ -428,7 +428,7 @@ func NewNativeWallet(cc ChainConfig, cfg *asset.WalletConfig, log util.Logger) *
 	}
 	var feeFetcher *feeratefetcher.Fetcher
 	if len(cc.FeeRateSources) > 0 {
-		feeFetcher = feeratefetcher.New(cc.FeeRateSources, log.SubLogger("FEE"))
+		feeFetcher = feeratefetcher.New(cc.FeeRateSources, maxFeeRate(cc.Info), log.SubLogger("FEE"))
 	}
 	var watchDepths [2]int32
 	for i, key := range []string{"externalquietdepth", "sweepinterval"} {
@@ -835,13 +835,26 @@ func (w *NativeWallet) FeeRate() uint64 {
 	// Fall back to an electrum fee estimate from the wallet's configured servers,
 	// available regardless of the chain backend (including neutrino). It is an
 	// estimatesmartfee-derived value of variable quality, so it is used only when
-	// the external sources above yield nothing.
+	// the external sources above yield nothing. Like a source's rate, an
+	// estimate above the asset's MaxFeeRate is not used.
 	if w.btcw != nil {
 		if r, err := w.btcw.FeeRate(ctx); err == nil {
+			if limit := maxFeeRate(w.cfg.Info); limit > 0 && r > limit {
+				w.log.Errorf("native: electrum fee estimate %d is above the maximum of %d", r, limit)
+				return 0
+			}
 			return r
 		}
 	}
 	return 0
+}
+
+// maxFeeRate returns the asset's MaxFeeRate, or zero for no limit.
+func maxFeeRate(info *asset.WalletInfo) uint64 {
+	if info == nil {
+		return 0
+	}
+	return info.MaxFeeRate
 }
 
 var _ asset.TxFeeEstimator = (*NativeWallet)(nil)

@@ -36,7 +36,7 @@ func TestLiveFeeSources(t *testing.T) {
 	}
 
 	// Composite: the path NativeWallet.FeeRate takes.
-	fetcher := feeratefetcher.New(BitcoinFeeSources(), log)
+	fetcher := feeratefetcher.New(BitcoinFeeSources(), 0, log)
 	rate := fetcher.Rate(ctx)
 	t.Logf("composite rate: %d sats/vB", rate)
 	if rate == 0 {
