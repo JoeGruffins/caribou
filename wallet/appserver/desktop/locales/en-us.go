@@ -95,6 +95,8 @@ var EnUS = map[string]*intl.Translation{
 	"Failed to save setting.":     {T: "Failed to save setting."},
 	"Require password to send":    {T: "Require password to send"},
 	"send_requires_password_desc": {T: "Every send and swap will require your password."},
+	"send_password_off_prompt":    {T: "Enter your password to stop requiring it for sends and swaps."},
+	"Turn off":                    {T: "Turn off"},
 	"Password":                    {T: "Password"},
 	"change_password_desc":        {T: "Changing it signs out every other device."},
 	"Change":                      {T: "Change"},

@@ -137,10 +137,18 @@ func (s *AppServer) apiGetWalletPeers(w http.ResponseWriter, r *http.Request) {
 // apiAddWalletPeer is the handler for the '/addwalletpeer' API request.
 func (s *AppServer) apiAddWalletPeer(w http.ResponseWriter, r *http.Request) {
 	var form struct {
-		AssetID uint32 `json:"assetID"`
-		Address string `json:"addr"`
+		AssetID uint32           `json:"assetID"`
+		Address string           `json:"addr"`
+		Pass    encode.PassBytes `json:"pass"`
 	}
+	defer form.Pass.Clear()
 	if !readPost(w, r, &form) {
+		return
+	}
+	// A peer the wallet trusts decides what chain data it sees, so this is
+	// gated like '/send'.
+	if err := s.requireSendPassword(form.Pass, r, "password required to change wallet peers"); err != nil {
+		s.writeAPIError(w, err)
 		return
 	}
 	err := s.core.AddWalletPeer(form.AssetID, form.Address)
@@ -154,10 +162,18 @@ func (s *AppServer) apiAddWalletPeer(w http.ResponseWriter, r *http.Request) {
 // apiRemoveWalletPeer is the handler for the '/removewalletpeer' API request.
 func (s *AppServer) apiRemoveWalletPeer(w http.ResponseWriter, r *http.Request) {
 	var form struct {
-		AssetID uint32 `json:"assetID"`
-		Address string `json:"addr"`
+		AssetID uint32           `json:"assetID"`
+		Address string           `json:"addr"`
+		Pass    encode.PassBytes `json:"pass"`
 	}
+	defer form.Pass.Clear()
 	if !readPost(w, r, &form) {
+		return
+	}
+	// Removing a peer can leave the wallet with only peers an attacker chose,
+	// so it is gated like adding one.
+	if err := s.requireSendPassword(form.Pass, r, "password required to change wallet peers"); err != nil {
+		s.writeAPIError(w, err)
 		return
 	}
 	err := s.core.RemoveWalletPeer(form.AssetID, form.Address)
@@ -1116,13 +1132,28 @@ func (s *AppServer) apiEstablishTrustline(w http.ResponseWriter, r *http.Request
 }
 
 // apiSetSendRequirePassword handles the 'setsendrequirespassword' API request,
-// toggling whether sending funds requires the app password.
+// toggling whether sending funds requires the app password. Turning it off
+// always needs the password typed in, never the session's cached one: the
+// setting guards against someone who holds only a session, and they must not be
+// able to switch it off. Turning it on needs nothing more than a session.
 func (s *AppServer) apiSetSendRequirePassword(w http.ResponseWriter, r *http.Request) {
 	form := &struct {
-		Require bool `json:"require"`
+		Require bool             `json:"require"`
+		Pass    encode.PassBytes `json:"pass"`
 	}{}
+	defer form.Pass.Clear()
 	if !readPost(w, r, form) {
 		return
+	}
+	if !form.Require {
+		if len(form.Pass) == 0 {
+			s.writeAPIError(w, errors.New("password required to stop requiring it for sends"))
+			return
+		}
+		if err := s.checkAppPassword(form.Pass); err != nil {
+			s.writeAPIError(w, fmt.Errorf("password error: %w", err))
+			return
+		}
 	}
 	if err := s.core.SetSendRequiresPassword(form.Require); err != nil {
 		s.writeAPIError(w, fmt.Errorf("error setting send-requires-password: %w", err))
@@ -1267,10 +1298,18 @@ func (s *AppServer) apiFiatRates(w http.ResponseWriter, r *http.Request) {
 // apiToggleRateSource handles the /toggleratesource API request.
 func (s *AppServer) apiToggleRateSource(w http.ResponseWriter, r *http.Request) {
 	form := &struct {
-		Disable bool   `json:"disable"`
-		Source  string `json:"source"`
+		Disable bool             `json:"disable"`
+		Source  string           `json:"source"`
+		Pass    encode.PassBytes `json:"pass"`
 	}{}
+	defer form.Pass.Clear()
 	if !readPost(w, r, form) {
+		return
+	}
+	// The fiat rates feed the USD cap on send fees, so choosing their sources
+	// is gated like '/send'.
+	if err := s.requireSendPassword(form.Pass, r, "password required to change rate sources"); err != nil {
+		s.writeAPIError(w, err)
 		return
 	}
 	err := s.core.ToggleRateSourceStatus(form.Source, form.Disable)
@@ -1313,10 +1352,18 @@ func (s *AppServer) apiStakeStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *AppServer) apiSetVSP(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		AssetID uint32 `json:"assetID"`
-		URL     string `json:"url"`
+		AssetID uint32           `json:"assetID"`
+		URL     string           `json:"url"`
+		Pass    encode.PassBytes `json:"pass"`
 	}
+	defer req.Pass.Clear()
 	if !readPost(w, r, &req) {
+		return
+	}
+	// The VSP gets paid and votes the wallet's tickets, so choosing one is
+	// gated like '/send'.
+	if err := s.requireSendPassword(req.Pass, r, "password required to change the VSP"); err != nil {
+		s.writeAPIError(w, err)
 		return
 	}
 	if err := s.core.SetVSP(req.AssetID, req.URL); err != nil {
@@ -1531,11 +1578,19 @@ func (s *AppServer) apiTxHistoryByTicker(w http.ResponseWriter, r *http.Request)
 
 func (s *AppServer) apiTakeAction(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		AssetID  uint32          `json:"assetID"`
-		ActionID string          `json:"actionID"`
-		Action   json.RawMessage `json:"action"`
+		AssetID  uint32           `json:"assetID"`
+		ActionID string           `json:"actionID"`
+		Action   json.RawMessage  `json:"action"`
+		Pass     encode.PassBytes `json:"pass"`
 	}
+	defer req.Pass.Clear()
 	if !readPost(w, r, &req) {
+		return
+	}
+	// The actions sign: they bump a transaction's fee, replace or abandon one,
+	// or fill a nonce gap. They are gated like '/send'.
+	if err := s.requireSendPassword(req.Pass, r, "password required to resolve a transaction"); err != nil {
+		s.writeAPIError(w, err)
 		return
 	}
 	if err := s.core.TakeAction(req.AssetID, req.ActionID, req.Action); err != nil {
@@ -1693,7 +1748,9 @@ func (s *AppServer) passOrCached(appPW []byte, r *http.Request) ([]byte, error) 
 
 // requireSendPassword checks for the app password the way '/send' does: an
 // explicit password, or the session's cached one, and only an explicit one
-// when send-requires-password is on. emptyPassMsg is returned when the setting
+// when send-requires-password is on. A caller with neither, such as one with
+// only the API token, is refused. It gates the actions that sign or move funds
+// and the settings that choose who the wallet trusts. emptyPassMsg is returned when the setting
 // is on and none was supplied.
 func (s *AppServer) requireSendPassword(pass encode.PassBytes, r *http.Request, emptyPassMsg string) error {
 	requirePW, err := s.core.SendRequiresPassword()

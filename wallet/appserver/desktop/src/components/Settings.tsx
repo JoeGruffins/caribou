@@ -38,42 +38,84 @@ function SettingsRow ({ title, desc, children, expansion }: {
 }
 
 /*
- * ToggleRow is a SettingsRow whose control is a Toggle persisted through an
- * API endpoint. The value is applied optimistically and reverted on failure;
- * onSaved mirrors the confirmed value into app.appSettings.
+ * SendPasswordRow is the send-requires-password setting. Turning it on is
+ * applied optimistically and reverted on failure. Turning it off needs the
+ * app password, as the server refuses to do it for a session alone, so the
+ * row expands to ask for it and the toggle stays on until it is accepted.
+ * The saved value is mirrored into app.appSettings for the send and swap
+ * forms.
  */
-function ToggleRow ({ title, desc, initial, save }: {
-  title: string
-  desc: string
-  initial: boolean
-  save: (on: boolean) => Promise<string>
-}) {
-  const [on, setOn] = useState(initial)
+function SendPasswordRow () {
+  const [on, setOn] = useState(app.appSettings.sendRequiresPassword)
+  const [confirming, setConfirming] = useState(false)
+  const [pw, setPW] = useState('')
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
 
-  const toggle = async (checked: boolean) => {
-    if (saving) return
+  const save = async (require: boolean, pass?: string): Promise<boolean> => {
     setSaving(true)
     setErr('')
-    const prev = on
-    setOn(checked) // optimistic
-    const errMsg = await save(checked)
+    const r = await postJSON('/api/setsendrequirespassword', { require, pass })
     setSaving(false)
-    if (errMsg !== '') {
-      setOn(prev) // revert on failure
-      setErr(errMsg)
+    if (!r.ok) {
+      setErr(r.errMsg || r.msg || t('Failed to save setting.'))
+      return false
     }
+    app.appSettings.sendRequiresPassword = require
+    return true
   }
 
+  const toggle = async (checked: boolean) => {
+    if (saving) return
+    setPW('')
+    setErr('')
+    if (!checked) {
+      setConfirming(true)
+      return
+    }
+    setConfirming(false)
+    setOn(true) // optimistic
+    if (!(await save(true))) setOn(false)
+  }
+
+  const onSubmit = async (e: FormEvent) => {
+    e.preventDefault()
+    if (saving || pw === '') return
+    if (await save(false, pw)) {
+      setOn(false)
+      setConfirming(false)
+    }
+    setPW('')
+  }
+
+  const expansion = confirming
+    ? (
+      <form className="pt-3" onSubmit={onSubmit}>
+        <div className="fs13 grey pb-2">{t('send_password_off_prompt')}</div>
+        <div className="mb-2">
+          <PasswordInput
+            value={pw}
+            onChange={e => setPW(e.target.value)}
+            placeholder={t('current password')}
+            disabled={saving}
+            autoFocus
+          />
+        </div>
+        <div aria-live="polite">
+          {err && <div className="errcolor fs13 pb-2">{err}</div>}
+        </div>
+        <button type="submit" className="feature w-100" disabled={saving || pw === ''}>{t('Turn off')}</button>
+        <button type="button" className="w-100 mt-2" disabled={saving} onClick={() => { setConfirming(false); setPW(''); setErr('') }}>
+          {t('Cancel')}
+        </button>
+      </form>
+      )
+    : (err ? <div className="errcolor fs12 pt-2">{err}</div> : null)
+
   return (
-    <SettingsRow
-      title={title}
-      desc={desc}
-      expansion={err ? <div className="errcolor fs12 pt-2">{err}</div> : null}
-    >
+    <SettingsRow title={t('Require password to send')} desc={t('send_requires_password_desc')} expansion={expansion}>
       {saving && <Spinner size={14} className="me-2" />}
-      <Toggle checked={on} onChange={toggle} disabled={saving} ariaLabel={title} />
+      <Toggle checked={on} onChange={toggle} disabled={saving} ariaLabel={t('Require password to send')} />
     </SettingsRow>
   )
 }
@@ -114,13 +156,6 @@ function ThemeRow () {
       </div>
     </SettingsRow>
   )
-}
-
-async function saveSendRequiresPW (on: boolean): Promise<string> {
-  const r = await postJSON('/api/setsendrequirespassword', { require: on })
-  if (!r.ok) return r.errMsg || r.msg || t('Failed to save setting.')
-  app.appSettings.sendRequiresPassword = on
-  return ''
 }
 
 /*
@@ -364,12 +399,7 @@ export default function Settings () {
         </div>
         <div className="section-label fs11 grey demi pt-3 pb-2">{t('Security')}</div>
         <div className="settings-card">
-          <ToggleRow
-            title={t('Require password to send')}
-            desc={t('send_requires_password_desc')}
-            initial={app.appSettings.sendRequiresPassword}
-            save={saveSendRequiresPW}
-          />
+          <SendPasswordRow />
           <PasswordRow />
         </div>
         <div className="section-label fs11 grey demi pt-3 pb-2">{t('Backup')}</div>

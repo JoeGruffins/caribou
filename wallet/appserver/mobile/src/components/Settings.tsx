@@ -228,37 +228,95 @@ function BiometricRows ({ b }: { b: CaribouBridge }) {
   )
 }
 
-// SendPasswordRow mirrors the desktop app-level send preference. The value is
+// SendPasswordRow is the send-requires-password setting. Turning it on is
+// applied optimistically and reverted on failure. Turning it off needs the app
+// password, as the server refuses to do it for a session alone, so a sheet
+// asks for it and the toggle stays on until it is accepted. The saved value is
 // written back to app.appSettings so the send and swap flows pick it up
 // without a refetch.
 function SendPasswordRow () {
   const [on, setOn] = useState(app.appSettings.sendRequiresPassword)
   const [saving, setSaving] = useState(false)
+  const [confirming, setConfirming] = useState(false)
   const [err, setErr] = useState('')
 
   const toggle = async (checked: boolean) => {
     if (saving) return
-    const prev = on
-    setSaving(true)
     setErr('')
-    setOn(checked) // optimistic
-    const r = await postJSON('/api/setsendrequirespassword', { require: checked })
+    if (!checked) {
+      setConfirming(true)
+      return
+    }
+    setSaving(true)
+    setOn(true) // optimistic
+    const r = await postJSON('/api/setsendrequirespassword', { require: true })
     setSaving(false)
     if (!r.ok) {
-      setOn(prev)
+      setOn(false)
       setErr(r.errMsg || r.msg || t('Failed to save setting.'))
       return
     }
-    app.appSettings.sendRequiresPassword = checked
+    app.appSettings.sendRequiresPassword = true
   }
 
   return (
-    <SettingRow
+    <>
+      <SettingRow
+        title={t('Require password to send')}
+        desc={err ? <span className='err'>{err}</span> : t('Every send and swap will require your password.')}
+      >
+        <Toggle on={on} onChange={toggle} disabled={saving} label={t('Require password to send')} />
+      </SettingRow>
+      {confirming && (
+        <SendPasswordOffSheet
+          onClose={() => setConfirming(false)}
+          onOff={() => { setOn(false); setConfirming(false) }}
+        />
+      )}
+    </>
+  )
+}
+
+// SendPasswordOffSheet asks for the app password to turn send-requires-password
+// off.
+function SendPasswordOffSheet ({ onClose, onOff }: { onClose: () => void, onOff: () => void }) {
+  const [pw, setPW] = useState('')
+  const [err, setErr] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+
+  const submit = async (e?: FormEvent) => {
+    e?.preventDefault()
+    if (submitting || pw === '') return
+    setErr('')
+    setSubmitting(true)
+    const r = await postJSON('/api/setsendrequirespassword', { require: false, pass: pw })
+    setSubmitting(false)
+    setPW('')
+    if (!r.ok) {
+      setErr(r.errMsg || r.msg || t('Failed to save setting.'))
+      return
+    }
+    app.appSettings.sendRequiresPassword = false
+    onOff()
+  }
+
+  return (
+    <Sheet
       title={t('Require password to send')}
-      desc={err ? <span className='err'>{err}</span> : t('Every send and swap will require your password.')}
+      onClose={() => { if (!submitting) onClose() }}
+      foot={
+        <button type='button' className='btn' disabled={submitting || pw === ''} onClick={() => submit()}>
+          {submitting ? <><Spinner />{t('Submitting...')}</> : t('Turn off')}
+        </button>
+      }
     >
-      <Toggle on={on} onChange={toggle} disabled={saving} label={t('Require password to send')} />
-    </SettingRow>
+      <form onSubmit={submit}>
+        <p className='setup-sub'>{t('send_password_off_prompt')}</p>
+        <label className='flbl mt16'>{t('Current password')}</label>
+        <PasswordField value={pw} onChange={setPW} label={t('Current password')} disabled={submitting} autoFocus />
+        {err && <div className='err-box mt12' aria-live='polite'>{err}</div>}
+      </form>
+    </Sheet>
   )
 }
 

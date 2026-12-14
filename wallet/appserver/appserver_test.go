@@ -1532,8 +1532,9 @@ func TestAPI_ToggleRatesource(t *testing.T) {
 	reader := new(TReader)
 
 	type rateSourceForm struct {
-		Disable bool   `json:"disable"`
-		Source  string `json:"source"`
+		Disable bool             `json:"disable"`
+		Source  string           `json:"source"`
+		Pass    encode.PassBytes `json:"pass"`
 	}
 
 	// Test enabling fiat rate sources.
@@ -1559,6 +1560,7 @@ func TestAPI_ToggleRatesource(t *testing.T) {
 		body := &rateSourceForm{
 			Disable: false,
 			Source:  test.source,
+			Pass:    encode.PassBytes("dummyAppPass"),
 		}
 		tCore.rateSourceErr = test.wantErr
 		ensureResponse(t, s.apiToggleRateSource, test.want, reader, writer, body, nil)
@@ -1587,6 +1589,7 @@ func TestAPI_ToggleRatesource(t *testing.T) {
 		body := &rateSourceForm{
 			Disable: true,
 			Source:  test.source,
+			Pass:    encode.PassBytes("dummyAppPass"),
 		}
 		tCore.rateSourceErr = test.wantErr
 		ensureResponse(t, s.apiToggleRateSource, test.want, reader, writer, body, nil)
