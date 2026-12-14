@@ -1243,6 +1243,10 @@ func (s *AppServer) apiUser(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Errorf("error reading send-requires-password setting: %v", err)
 		}
+		settings.AutoLockMinutes, err = s.core.AutoLockMinutes()
+		if err != nil {
+			log.Errorf("error reading auto-lock setting: %v", err)
+		}
 	}
 
 	// A failed read counts as "not accepted": the user is asked again rather

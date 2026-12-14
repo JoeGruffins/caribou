@@ -72,6 +72,13 @@ type DB interface {
 	// SendRequiresPassword gets whether sending requires the app password.
 	// If no value has been stored, false is returned without an error.
 	SendRequiresPassword() (bool, error)
+	// SetAutoLockMinutes stores how many minutes without user activity lock
+	// the app. 0 turns auto-lock off.
+	SetAutoLockMinutes(minutes uint32) error
+	// AutoLockMinutes gets how many minutes without user activity lock the
+	// app. If no value has been stored, 0 (never) is returned without an
+	// error.
+	AutoLockMinutes() (uint32, error)
 	// SetAcceptedTermsVersion records the version of the Terms of Use and
 	// Privacy Policy the user has accepted.
 	SetAcceptedTermsVersion(version string) error

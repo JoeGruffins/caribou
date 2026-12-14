@@ -166,6 +166,8 @@ type clientCore interface {
 	APIToken() (string, error)
 	SetSendRequiresPassword(require bool) error
 	SendRequiresPassword() (bool, error)
+	SetAutoLockMinutes(minutes uint32) error
+	AutoLockMinutes() (uint32, error)
 	SetAcceptedTermsVersion(version string) error
 	AcceptedTermsVersion() (string, error)
 	VerifyPassword(pw []byte) error
@@ -312,6 +314,9 @@ type AppServer struct {
 	// could interleave with a biometric Unlock and leave a grant referencing an
 	// auth token the logout just cleared.
 	sessionMtx sync.Mutex
+
+	// lastActivity is the unix time the user was last active, for auto-lock.
+	lastActivity atomic.Int64
 
 	authMtx         sync.RWMutex
 	authTokens      map[string]bool
@@ -605,6 +610,8 @@ func New(cfg *Config) (*AppServer, error) {
 			apiAuth.Post("/togglewalletstatus", s.apiToggleWalletStatus)
 			apiAuth.Post("/send", s.apiSend)
 			apiAuth.Post("/setsendrequirespassword", s.apiSetSendRequirePassword)
+			apiAuth.Post("/setautolock", s.apiSetAutoLock)
+			apiAuth.Post("/activity", s.apiActivity)
 			apiAuth.Post("/establishtrustline", s.apiEstablishTrustline)
 			apiAuth.Post("/exportseed", s.apiExportSeed)
 			apiAuth.Post("/restorewalletinfo", s.apiRestoreWalletInfo)
@@ -846,6 +853,12 @@ func (s *AppServer) Connect(ctx context.Context) (*sync.WaitGroup, error) {
 		s.readNotifications(ctx)
 	}()
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.autoLockLoop(ctx)
+	}()
+
 	log.Infof("Web server listening on %s (https = %v)", s.addr, https)
 	if s.banner {
 		// With the capability gate on, this carries the token. It goes to
@@ -986,6 +999,9 @@ func (s *AppServer) authorize() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// A new session is activity. Recorded first, so that auto-lock can't
+	// measure the new session against activity from before it.
+	s.noteActivity()
 	s.authMtx.Lock()
 	s.authTokens[token] = true
 	s.authMtx.Unlock()

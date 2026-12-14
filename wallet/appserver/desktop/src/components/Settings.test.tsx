@@ -159,3 +159,21 @@ describe('Settings > PasswordRow', () => {
     expect(postJSON).not.toHaveBeenCalled()
   })
 })
+
+describe('Settings > AutoLockRow', () => {
+  it('saves the picked time and reverts when the save fails', async () => {
+    vi.mocked(postJSON).mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce({ ok: false, errMsg: 'save failed' })
+    render(<Settings />)
+
+    const select = screen.getByLabelText('Auto-lock') as HTMLSelectElement
+    expect(select.value).toBe('0')
+    fireEvent.change(select, { target: { value: '30' } })
+    await waitFor(() => expect(app.appSettings.autoLockMinutes).toBe(30))
+    expect(postJSON).toHaveBeenLastCalledWith('/api/setautolock', { minutes: 30 })
+
+    fireEvent.change(select, { target: { value: '0' } })
+    expect(await screen.findByText('save failed')).toBeDefined()
+    expect(select.value).toBe('30')
+    expect(app.appSettings.autoLockMinutes).toBe(30)
+  })
+})

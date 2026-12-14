@@ -39,6 +39,7 @@ var (
 	companionTokenKey      = []byte("companionToken")
 	apiTokenKey            = []byte("apiToken")
 	sendRequiresPwKey      = []byte("sendRequiresPassword")
+	autoLockKey            = []byte("autoLockMinutes")
 	termsVersionKey        = []byte("termsVersion")
 	pokesKey               = []byte("pokes")
 )
@@ -678,6 +679,32 @@ func (d *kvDB) SendRequiresPassword() (bool, error) {
 		return false, err
 	}
 	return bytes.Equal(b, encode.ByteTrue), nil
+}
+
+// SetAutoLockMinutes stores how many minutes without user activity lock the
+// app. For 0 the key is deleted, so the default (no value stored) reads back
+// as 0, never.
+func (d *kvDB) SetAutoLockMinutes(minutes uint32) error {
+	if minutes == 0 {
+		return deleteIfExists(d.app, autoLockKey)
+	}
+	return d.app.Set(autoLockKey, encode.Uint32Bytes(minutes), kvstore.WithReplace())
+}
+
+// AutoLockMinutes retrieves how many minutes without user activity lock the
+// app. If no value has been stored, 0 is returned without an error.
+func (d *kvDB) AutoLockMinutes() (uint32, error) {
+	b, err := d.app.Get(autoLockKey)
+	if err != nil {
+		if errors.Is(err, kvstore.ErrKeyNotFound) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if len(b) != 4 {
+		return 0, fmt.Errorf("stored auto-lock time is %d bytes, not 4", len(b))
+	}
+	return encode.BytesToUint32(b), nil
 }
 
 // SetAcceptedTermsVersion records the version of the Terms of Use and Privacy

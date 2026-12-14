@@ -215,6 +215,12 @@ func (tdb *TDB) SetSendRequiresPassword(require bool) error {
 func (tdb *TDB) SendRequiresPassword() (bool, error) {
 	return false, nil
 }
+func (tdb *TDB) SetAutoLockMinutes(minutes uint32) error {
+	return nil
+}
+func (tdb *TDB) AutoLockMinutes() (uint32, error) {
+	return 0, nil
+}
 
 func (tdb *TDB) SetAcceptedTermsVersion(version string) error {
 	tdb.acceptedTerms = version

@@ -35,6 +35,9 @@ export class Application {
   inited: boolean
   authed: boolean
   appSettings: AppSettings
+  // onSessionEnd is called with the new state when the server has ended the
+  // session, so the shell can show its unlock screen.
+  onSessionEnd: (r: AppState) => void
   pageLoaded: (d: PageData) => void
   reRender: () => void
   pageData: PageData
@@ -49,12 +52,13 @@ export class Application {
 
   constructor () {
     this.user = null
-    this.appSettings = { sendRequiresPassword: false }
+    this.appSettings = { sendRequiresPassword: false, autoLockMinutes: 0 }
     this.pageData = { pageParts: [''], pageRoot: '', data: {}, query: new URLSearchParams() }
     this.balanceUpdaters = {}
     this.fiatRateUpdaters = {}
     this.noteReceivers = {}
     this.setForm = () => { }
+    this.onSessionEnd = () => { }
 
     // Loggers can be enabled by setting a truthy value to the loggerID using
     // enableLogger. Settings are stored across sessions. See docstring for the
@@ -151,6 +155,8 @@ export class Application {
   async fetchAppState (): Promise<AppState> {
     const r = await getJSON('/api/user')
     const needsTickers = r.user && !this.user
+    // A failed request has no user either, but says nothing of the session.
+    const sessionEnded = r.ok && this.authed && !r.user
     this.user = r.user
     this.inited = r.inited
     this.authed = Boolean(r.user)
@@ -163,6 +169,7 @@ export class Application {
     this.appVersion = r.appVersion ?? ''
     if (needsTickers) this.prepareTickerAssets()
     this.syncSocket()
+    if (sessionEnded) this.onSessionEnd(r)
     return r
   }
 

@@ -158,6 +158,59 @@ function ThemeRow () {
   )
 }
 
+const autoLockOptions = [0, 15, 30, 60]
+
+/*
+ * AutoLockRow picks how long without mouse or keyboard use locks the app. The
+ * choice is applied optimistically and reverted on failure.
+ */
+function AutoLockRow () {
+  const [minutes, setMinutes] = useState(app.appSettings.autoLockMinutes)
+  const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState('')
+
+  const pick = async (m: number) => {
+    const prev = minutes
+    setSaving(true)
+    setErr('')
+    setMinutes(m) // optimistic
+    const r = await postJSON('/api/setautolock', { minutes: m })
+    setSaving(false)
+    if (!r.ok) {
+      setMinutes(prev)
+      setErr(r.errMsg || r.msg || t('Failed to save setting.'))
+      return
+    }
+    app.appSettings.autoLockMinutes = m
+  }
+
+  // A time set some other way, such as through the API, is listed too.
+  const options = autoLockOptions.includes(minutes) ? autoLockOptions : [...autoLockOptions, minutes]
+
+  return (
+    <SettingsRow
+      title={t('Auto-lock')}
+      desc={t('auto_lock_desc')}
+      expansion={err ? <div className="errcolor fs12 pt-2">{err}</div> : null}
+    >
+      {saving && <Spinner size={14} className="me-2" />}
+      <div className="form-input-bg flex-center p-2 hoverbg">
+        <select
+          className="pointer"
+          aria-label={t('Auto-lock')}
+          value={minutes}
+          disabled={saving}
+          onChange={e => pick(Number(e.target.value))}
+        >
+          {options.map(m => (
+            <option key={m} value={m}>{m === 0 ? t('Never') : tvar('auto_lock_minutes', { n: String(m) })}</option>
+          ))}
+        </select>
+      </div>
+    </SettingsRow>
+  )
+}
+
 /*
  * PasswordRow changes the app password through /api/changeapppass. The form
  * expands inline beneath the row. A successful change deauthorizes every
@@ -400,6 +453,7 @@ export default function Settings () {
         <div className="section-label fs11 grey demi pt-3 pb-2">{t('Security')}</div>
         <div className="settings-card">
           <SendPasswordRow />
+          <AutoLockRow />
           <PasswordRow />
         </div>
         <div className="section-label fs11 grey demi pt-3 pb-2">{t('Backup')}</div>

@@ -612,6 +612,18 @@ func (c *Core) SendRequiresPassword() (bool, error) {
 	return c.db.SendRequiresPassword()
 }
 
+// SetAutoLockMinutes stores how many minutes without user activity lock the
+// app. 0 turns auto-lock off.
+func (c *Core) SetAutoLockMinutes(minutes uint32) error {
+	return c.db.SetAutoLockMinutes(minutes)
+}
+
+// AutoLockMinutes returns how many minutes without user activity lock the app,
+// or 0 if auto-lock is off, which is the default.
+func (c *Core) AutoLockMinutes() (uint32, error) {
+	return c.db.AutoLockMinutes()
+}
+
 // SetAcceptedTermsVersion records the version of the Terms of Use and Privacy
 // Policy the user has accepted.
 func (c *Core) SetAcceptedTermsVersion(version string) error {

@@ -37,6 +37,7 @@ func RunSuite(t *testing.T, newDB func(t *testing.T) db.DB) {
 	run("DisabledRateSources", testDisabledRateSources)
 	run("Language", testLanguage)
 	run("SendRequiresPassword", testSendRequiresPassword)
+	run("AutoLockMinutes", testAutoLockMinutes)
 	run("AcceptedTermsVersion", testAcceptedTermsVersion)
 	run("Tokens", testTokens)
 	run("Multisig", testMultisig)
@@ -560,6 +561,25 @@ func testLanguage(t *testing.T, d db.DB) {
 		}
 		if lang != want {
 			t.Fatalf("language wrong, wanted %q, got %q", want, lang)
+		}
+	}
+}
+
+func testAutoLockMinutes(t *testing.T, d db.DB) {
+	// Nothing stored reads back as 0 without an error, and 0 clears a stored
+	// value.
+	for i, want := range []uint32{0, 15, 60, 0} {
+		if i > 0 {
+			if err := d.SetAutoLockMinutes(want); err != nil {
+				t.Fatalf("SetAutoLockMinutes(%d) error: %v", want, err)
+			}
+		}
+		got, err := d.AutoLockMinutes()
+		if err != nil {
+			t.Fatalf("AutoLockMinutes error: %v", err)
+		}
+		if got != want {
+			t.Fatalf("AutoLockMinutes = %d, wanted %d", got, want)
 		}
 	}
 }
