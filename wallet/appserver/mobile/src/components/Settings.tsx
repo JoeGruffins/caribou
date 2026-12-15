@@ -320,7 +320,7 @@ function SendPasswordOffSheet ({ onClose, onOff }: { onClose: () => void, onOff:
   )
 }
 
-// ChangePasswordSheet changes the app password through /api/changeapppass. A
+// ChangePasswordSheet changes the app password through app.changePassword. A
 // successful change deauthorizes every other session; this session receives
 // fresh credentials in the response cookies, so no re-login is needed.
 function ChangePasswordSheet ({ onClose, onChanged }: { onClose: () => void, onChanged: () => void }) {
@@ -339,7 +339,7 @@ function ChangePasswordSheet ({ onClose, onChanged }: { onClose: () => void, onC
     if (!canSubmit) return
     setErr('')
     setSubmitting(true)
-    const r = await postJSON('/api/changeapppass', { appPW: cur, newAppPW: next })
+    const r = await app.changePassword(cur, next)
     setSubmitting(false)
     if (!r.ok) {
       setErr(r.errMsg || r.msg || t('Failed to change password.'))

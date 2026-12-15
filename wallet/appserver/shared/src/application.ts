@@ -184,6 +184,20 @@ export class Application {
     else ws.disconnect()
   }
 
+  /*
+   * changePassword changes the app password and returns the server's response.
+   * The server ends every session and drops its sockets before this one's new
+   * cookies arrive, so refetching the state in between would read as a logout.
+   * The socket is closed first so its close handler can't do that, and it is
+   * reopened once the response is in.
+   */
+  async changePassword (appPW: string, newAppPW: string): Promise<any> {
+    ws.disconnect()
+    const r = await postJSON('/api/changeapppass', { appPW, newAppPW })
+    await this.fetchAppState()
+    return r
+  }
+
   async changeLocale (lang: string) {
     await postJSON('/api/setlocale', lang)
     await loadLocale(lang, this.commitHash, false)

@@ -212,7 +212,7 @@ function AutoLockRow () {
 }
 
 /*
- * PasswordRow changes the app password through /api/changeapppass. The form
+ * PasswordRow changes the app password through app.changePassword. The form
  * expands inline beneath the row. A successful change deauthorizes every
  * other session; this session receives fresh credentials in the response
  * cookies, so no re-login is needed here.
@@ -250,7 +250,7 @@ function PasswordRow () {
     }
     setErr('')
     setSubmitting(true)
-    const r = await postJSON('/api/changeapppass', { appPW: currentPW, newAppPW: newPW })
+    const r = await app.changePassword(currentPW, newPW)
     setSubmitting(false)
     if (!r.ok) {
       setErr(r.errMsg || r.msg || t('Failed to change password.'))

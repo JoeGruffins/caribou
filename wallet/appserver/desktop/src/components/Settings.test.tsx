@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { postJSON } from '@caribou/shared/http'
+import { getJSON, postJSON } from '@caribou/shared/http'
 import app from '@caribou/shared/application'
 import { resetApp } from '@caribou/shared/testUtils'
 import Settings from './Settings'
 
-vi.mock('@caribou/shared/http', () => ({ postJSON: vi.fn() }))
+vi.mock('@caribou/shared/http', () => ({ postJSON: vi.fn(), getJSON: vi.fn() }))
 
 beforeEach(() => {
   resetApp()
@@ -14,6 +14,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.mocked(postJSON).mockReset()
+  vi.mocked(getJSON).mockReset()
 })
 
 describe('Settings > SeedRow', () => {
@@ -131,6 +132,7 @@ describe('Settings > PasswordRow', () => {
 
   it('collapses the form and reports success on a completed change', async () => {
     vi.mocked(postJSON).mockResolvedValue({ ok: true })
+    vi.mocked(getJSON).mockResolvedValue({ ok: true, user: null, inited: true, lang: app.lang, langs: [] })
     render(<Settings />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Change' }))
