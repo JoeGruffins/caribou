@@ -182,7 +182,7 @@ export default function Send ({ ticker, assetID }: SendProps) {
   const sendsFrom = activeVariants(ta).length > 1 ? tvar('{{ name }} on {{ network }}', { name: ta.name, network: net?.name ?? '' }) : ta.name
 
   if (step === 'to') {
-    const canContinue = Boolean(f.addrValid) && f.destTagValid
+    const canContinue = Boolean(f.addrValid) && !f.receiversPending && f.destTagValid
     const paste = async () => {
       const s = (await readClipboard()).trim()
       if (s) f.setAddress(s)
@@ -223,7 +223,10 @@ export default function Send ({ ticker, assetID }: SendProps) {
                 <button type='button' className='chip tile' onClick={paste}><PasteIcon />{t('Paste')}</button>
               </div>
             </div>
-            {f.addrValid === false && <div className='field-err'>{t('This is not a valid address for this network.')}</div>}
+            {f.addrValid === false && <div className='field-err'>{f.addrReason || t('This is not a valid address for this network.')}</div>}
+            {f.addrValid === true && f.recipientNote && (
+              <div className='callout caution strong mt12'><Icon name='info' /><span>{f.recipientNote}</span></div>
+            )}
 
             {f.supportsDestTag && (
               <>
@@ -359,6 +362,9 @@ export default function Send ({ ticker, assetID }: SendProps) {
             <div className='review-amt'>{amountLabel}</div>
             {amountFiat && <div className='grey fs15 mt4'>{amountFiat}</div>}
           </div>
+          {f.recipientNote && (
+            <div className='callout caution strong mb12'><Icon name='info' /><span>{f.recipientNote}</span></div>
+          )}
           <div className='list'>
             <div className='kv'><span>{t('To')}</span><span className='mono addr-full'>{f.address}</span></div>
             {f.supportsDestTag && f.destTag !== '' && <div className='kv'><span>{t('Destination tag')}</span><span className='mono'>{f.destTag}</span></div>}

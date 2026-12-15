@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { postJSON } from '@caribou/shared/http'
 import app from '@caribou/shared/application'
-import { ApprovalStatus, TrustlineState } from '@caribou/shared/registry'
+import { ApprovalStatus, TrustlineState, traitReceiverLister } from '@caribou/shared/registry'
 import { makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import Receive from './Receive'
 
@@ -172,5 +172,64 @@ describe('Receive minimum first deposit', () => {
 
     await screen.findByText('rXRPADDRESS')
     expect(screen.queryByText(/first deposit must be at least/)).toBeNull()
+  })
+})
+
+describe('Receive address forms', () => {
+  // A Zcash-like wallet that lists the receivers of an address: the deposit
+  // address is unified, with a shielded and a transparent receiver.
+  const zecID = 133
+  const ua = 'u1' + 'q'.repeat(200)
+  const tAddr = 't1transparentreceiver'
+
+  function setUpZec (traits: number) {
+    app.user = makeUser([makeAsset(zecID, 'ZEC', { name: 'Zcash', wallet: makeWallet(zecID, { traits }) })])
+    app.prepareTickerAssets()
+    vi.mocked(postJSON).mockImplementation(async (path: string) => {
+      switch (path) {
+        case '/api/depositaddress': return { ok: true, address: ua }
+        case '/api/addressreceivers':
+          return {
+            ok: true,
+            receivers: [
+              { kind: 'shielded', pool: 'Ironwood', address: 'u1orchard', preferred: true },
+              { kind: 'transparent', pool: 'Transparent', address: tAddr, preferred: false }
+            ]
+          }
+      }
+      return { ok: false }
+    })
+  }
+
+  it('shows the unified address first and switches to each receiver alone', async () => {
+    setUpZec(traitReceiverLister)
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.assign(navigator, { clipboard: { writeText } })
+    render(<Receive ticker="ZEC" />)
+
+    const unifiedOpt = await screen.findByRole('radio', { name: 'Unified' })
+    expect(unifiedOpt).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByTitle(ua)).toBeInTheDocument()
+    expect(screen.getByText(/An older wallet may pay it publicly instead/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Shielded' }))
+    expect(screen.getByTitle('u1orchard')).toBeInTheDocument()
+    expect(screen.queryByTitle(ua)).toBeNull()
+    expect(screen.getByText(/Payments to this address are private/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Transparent' }))
+    expect(screen.getByTitle(tAddr)).toBeInTheDocument()
+    expect(screen.getByText(/Payments to it are public on the blockchain/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy Address' }))
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(tAddr))
+  })
+
+  it('offers no choice for a wallet that does not list receivers', async () => {
+    setUpZec(0)
+    render(<Receive ticker="ZEC" />)
+    expect(await screen.findByTitle(ua)).toBeInTheDocument()
+    expect(screen.queryByRole('radiogroup')).toBeNull()
+    expect(vi.mocked(postJSON).mock.calls.some(([path]) => path === '/api/addressreceivers')).toBe(false)
   })
 })
