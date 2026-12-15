@@ -476,13 +476,17 @@ therefore builds without a Rust toolchain.
 
 Requirements:
 
-- Rust 1.89 or newer.
+- Rust 1.89 or newer. Release builds use the version pinned in
+  `release/Dockerfile`.
+- llvm-objcopy and llvm-ar: `rustup component add llvm-tools`, the tools in
+  `PATH`, or ones named by `LLVM_OBJCOPY` and `LLVM_AR`.
 - [uniffi-bindgen-go](https://github.com/NordSecurity/uniffi-bindgen-go) at
   the version that matches the `uniffi` crate in `rust/Cargo.toml`:
 
   ```sh
   cargo install uniffi-bindgen-go \
-    --git https://github.com/NordSecurity/uniffi-bindgen-go --tag v0.7.1+v0.31.0
+    --git https://github.com/NordSecurity/uniffi-bindgen-go \
+    --rev 0b7fb4ceef12021bd7f790cc516fa9133e001813   # tag v0.7.1+v0.31.0
   ```
 
 From this directory:
@@ -495,12 +499,43 @@ go build -tags zec ./...
 `build.sh` builds the crate, copies the static library to
 `lib/<os>-<arch>/libzeclib.a`, and regenerates `internal/ffi/ffi.go` and
 `internal/ffi/ffi.h`. The generated bindings are tracked and the library is
-not. `./build.sh --check` also exits with an error if the bindings on disk
+not. The staged library has its LLVM bitcode, its COFF `.drectve` sections
+and its `.dwo` members removed, all of which the go command refuses in an
+archive named in cgo `LDFLAGS` since Go 1.26.11. The bitcode comes from the
+prebuilt `compiler_builtins`, which rustc leaves out of LTO, the directives are
+DLL export controls that do nothing for an executable, and the `.dwo` members
+are split debug info, some of it empty objects, that define no symbols. `./build.sh --check` also exits with an error if the bindings on disk
 were out of date. `CARGO_BUILD_JOBS` limits build parallelism. The first build
 compiles about 300 crates.
 
-Only Linux is supported so far. Another platform needs its link flags in
-`internal/ffi/link.go` and its shared-library name in `build.sh`.
+The bindings are generated on Linux only: the host build reads them from the
+crate's shared library, whose name `build.sh` knows for Linux alone. Other
+platforms take the static library alone, which `./build.sh --target
+GOOS/GOARCH` builds and stages without touching the bindings. It covers
+linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64,
+android/arm64 and android/amd64, and gomobile's ios/arm64,
+iossimulator/arm64 and iossimulator/amd64. It needs the target's Rust
+standard library and a C compiler for the target, for the bundled SQLite and
+libsecp256k1, named by `TARGET_CC` and `TARGET_AR` when cross compiling:
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+TARGET_CC=aarch64-linux-gnu-gcc TARGET_AR=aarch64-linux-gnu-ar \
+  ./build.sh --target linux/arm64
+CC=aarch64-linux-gnu-gcc CGO_ENABLED=1 GOOS=linux GOARCH=arm64 \
+  go build -tags zec ./...
+```
+
+Each platform's link flags are in `internal/ffi/link.go`: the static library
+and the system libraries rustc lists for it (`--target` prints them). iOS is
+the exception. gomobile binds iOS as a static archive that leaves the
+library's symbols undefined, and the device and simulator builds share a GOOS
+and GOARCH, so `wallet/ios/bind.sh` merges the library into each slice of
+the framework it builds. `wallet/android/bind.sh` builds the Android library
+itself, unless it is staged already. Release builds compile the library for
+every target from the commit being released, in stages that hold no
+credential and have no network (`release/common.sh`, `zeclib_stages`), with
+the Rust toolchain that `release/Dockerfile` pins.
 
 The librustzcash crates are pinned to exact versions in `rust/Cargo.toml`
 because they are released as a matched set. The `uniffi` crate and

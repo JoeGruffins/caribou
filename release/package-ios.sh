@@ -55,13 +55,16 @@
 #                      instead of wallet/asset/xmr/lib/
 #   --no-xmr           build without Monero support. Pipeline testing only:
 #                      such a build is never uploaded.
+#   --no-zec           build without Zcash support, skipping the Rust build
+#                      of zeclib. Pipeline testing only: such a build is
+#                      never uploaded.
 #   --upload           validate and upload the .ipa after the checks pass
 #   --upload-only      validate and upload the .ipa an earlier run of this
 #                      script built and checked for the same version and
 #                      build number, without building again
 #   --allow-toolchain-mismatch
-#                      warn instead of stopping when Xcode, XcodeGen, Go or
-#                      Node is not the pinned version
+#                      warn instead of stopping when Xcode, XcodeGen, Go,
+#                      Node or Rust is not the pinned version
 
 set -euo pipefail
 
@@ -83,7 +86,7 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; }
 
-TAG="" REF="" BUILD="" XMR_LIBS="" NO_XMR=0 UPLOAD=0 UPLOAD_ONLY=0 ALLOW_MISMATCH=0
+TAG="" REF="" BUILD="" XMR_LIBS="" NO_XMR=0 NO_ZEC=0 UPLOAD=0 UPLOAD_ONLY=0 ALLOW_MISMATCH=0
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 	-h | --help) usage; exit 0 ;;
@@ -91,6 +94,7 @@ while [[ $# -gt 0 ]]; do
 	--build) BUILD="${2:?--build needs a number}"; shift 2 ;;
 	--xmr-libs) XMR_LIBS="$(cd "${2:?--xmr-libs needs a directory}" && pwd)"; shift 2 ;;
 	--no-xmr) NO_XMR=1; shift ;;
+	--no-zec) NO_ZEC=1; shift ;;
 	--upload) UPLOAD=1; shift ;;
 	--upload-only) UPLOAD=1; UPLOAD_ONLY=1; shift ;;
 	--allow-toolchain-mismatch) ALLOW_MISMATCH=1; shift ;;
@@ -100,6 +104,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$TAG" || -n "$REF" ]] || die "a release tag (vX.Y.Z) or --ref <commit> is required"
 [[ "$NO_XMR" == 1 && "$UPLOAD" == 1 ]] && die "a --no-xmr build is for pipeline testing and is never uploaded"
+[[ "$NO_ZEC" == 1 && "$UPLOAD" == 1 ]] && die "a --no-zec build is for pipeline testing and is never uploaded"
 [[ "$(uname)" == "Darwin" ]] || die "this script runs on macOS only; the iOS toolchain is part of Xcode"
 
 # ---------------------------------------------------------------------------
@@ -145,14 +150,25 @@ fi
 # ---------------------------------------------------------------------------
 # upload: validate and upload the .ipa in ${OUT}, through wallet/ios/release.sh
 # in the export it was built from, and only if the export still holds the
-# same .ipa and it embeds Monero.framework. A --no-xmr build has the same
-# file name and commit, and an upload of it would use up the build number.
+# same .ipa, it embeds Monero.framework and its Go core carries the Zcash
+# backend. A --no-xmr or --no-zec build has the same file name and commit,
+# and an upload of it would use up the build number.
 upload() {
 	local ipa="${OUT}/${APP_NAME}-${VERSION}-${BUILD}.ipa" exported listing
 	[[ -f "$ipa" ]] || die "no ${APP_NAME}-${VERSION}-${BUILD}.ipa in ${OUT}; build it first"
 	listing="$(unzip -Z1 "$ipa")" || die "cannot read ${ipa}"
 	grep -q '^Payload/[^/]*\.app/Frameworks/Monero\.framework/' <<<"$listing" ||
 		die "$(basename "$ipa") does not embed Monero.framework (a --no-xmr build?); it is not uploaded"
+	# The zec tag adds the cgo package that links zeclib, and Go keeps the
+	# names of its functions in the binary, stripped or not. The contents go
+	# through a file: grep -q stops reading at the first match, which would
+	# fail unzip in a pipeline.
+	unzip -p "$ipa" >"${OUT}/ipa-contents" || die "cannot read ${ipa}"
+	LC_ALL=C grep -aqF 'github.com/bisoncraft/caribou/wallet/asset/zec/zeclib/internal/ffi.' "${OUT}/ipa-contents" || {
+		rm -f "${OUT}/ipa-contents"
+		die "$(basename "$ipa") does not carry the Zcash backend (a --no-zec build?); it is not uploaded"
+	}
+	rm -f "${OUT}/ipa-contents"
 	[[ "$(cat "${OUT}/COMMIT" 2>/dev/null)" == "$COMMIT" ]] || die "${OUT} holds a build of another commit"
 	exported="$(find "${SRC}/wallet/ios/build/export" -maxdepth 1 -name '*.ipa' -print -quit 2>/dev/null || true)"
 	if [[ -z "$exported" ]] || ! cmp -s "$exported" "$ipa"; then
@@ -189,6 +205,19 @@ have="$(go env GOVERSION)"; have="${have#go}"
 want="$(pin NODE_VERSION)"
 have="$(node --version)"; have="${have#v}"
 [[ "${have%%.*}" == "${want%%.*}" ]] || mismatch "Node is ${have}, the release is pinned to ${want}"
+# Rust compiles zeclib, the Zcash backend, for the three iOS targets
+# (wallet/ios/bind.sh). Its version is the builder image's, exactly.
+if [[ "$NO_ZEC" != 1 ]]; then
+	command -v rustc >/dev/null || die "rustc not found on PATH (Zcash support needs Rust; see wallet/ios/bind.sh)"
+	want="$(pin RUST_VERSION)"
+	have="$(rustc --version | awk '{ print $2 }')"
+	[[ "$have" == "$want" ]] || mismatch "Rust is ${have}, the release is pinned to ${want}"
+	# Asked of the rustc just compared, which need not be rustup's.
+	for t in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+		[[ -d "$(rustc --print target-libdir --target "$t" 2>/dev/null)" ]] ||
+			die "the Rust standard library for $t is not installed (rustup target add $t)"
+	done
+fi
 
 # ---------------------------------------------------------------------------
 # Upload credentials, with --upload, resolved by the ref's own
@@ -246,14 +275,27 @@ log "building mobile web UI"
 (cd "${SRC}/wallet/appserver" && npm ci --no-audit --no-fund && npm run build --workspace=mobile)
 
 log "binding the Go core"
-xmr=""
+xmr="" zec=""
+[[ "$NO_ZEC" != 1 ]] && zec=1
+# Cargo reads its configuration, which can name a compiler wrapper, a linker
+# or a replacement registry, from its home, and flags and wrappers from the
+# environment. The bind gets a cargo home of its own, which keeps only the
+# download cache between builds, and none of those variables, as the
+# container stages do (release/common.sh run_stage).
+cargo_home="${OUT}/cargo"
+for d in registry/index registry/cache git/db; do
+	mkdir -p "${cache}/cargo-darwin/${d}" "${cargo_home}/$(dirname "$d")"
+	ln -sfn "${cache}/cargo-darwin/${d}" "${cargo_home}/${d}"
+done
 spec="project.yml"
 if [[ "$NO_XMR" != 1 ]]; then
 	xmr=1
 	spec="project.xmr.yml"
 fi
 (cd "${SRC}/wallet/ios" &&
-	CARIBOU_SKIP_WEB_BUILD=1 CARIBOU_XMR="$xmr" CARIBOU_GO_LDFLAGS="-X ${GO_VERSION_SYMBOL}=${VERSION}" ./bind.sh)
+	env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER \
+		-u CARGO_BUILD_RUSTC_WRAPPER -u CARGO_TARGET_DIR CARGO_HOME="$cargo_home" \
+		CARIBOU_SKIP_WEB_BUILD=1 CARIBOU_XMR="$xmr" CARIBOU_ZEC="$zec" CARIBOU_GO_LDFLAGS="-X ${GO_VERSION_SYMBOL}=${VERSION}" ./bind.sh)
 
 # The team id reaches Xcode through the git-ignored Local.xcconfig, which an
 # export never contains.
