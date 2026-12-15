@@ -85,6 +85,9 @@ type sendForm struct {
 // /settings page and returned with the /api/user response.
 type appSettings struct {
 	SendRequiresPassword bool `json:"sendRequiresPassword"`
+	// AutoLockMinutes is how many minutes without activity lock the app, or 0
+	// for never.
+	AutoLockMinutes uint32 `json:"autoLockMinutes"`
 }
 
 type buildInfoResponse struct {

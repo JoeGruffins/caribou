@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { postJSON } from '@caribou/shared/http'
+import { getJSON, postJSON } from '@caribou/shared/http'
 import app from '@caribou/shared/application'
 import { resetApp } from '@caribou/shared/testUtils'
 import Settings from './Settings'
 
-vi.mock('@caribou/shared/http', () => ({ postJSON: vi.fn() }))
+vi.mock('@caribou/shared/http', () => ({ postJSON: vi.fn(), getJSON: vi.fn() }))
 
 beforeEach(() => {
   resetApp()
@@ -14,6 +14,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.mocked(postJSON).mockReset()
+  vi.mocked(getJSON).mockReset()
 })
 
 describe('Settings > SeedRow', () => {
@@ -72,7 +73,7 @@ describe('Settings > ThemeRow', () => {
   })
 })
 
-describe('Settings > ToggleRow', () => {
+describe('Settings > SendPasswordRow', () => {
   it('reverts the optimistic toggle when the save request fails', async () => {
     app.appSettings.sendRequiresPassword = false
     vi.mocked(postJSON).mockResolvedValue({ ok: false, errMsg: 'save failed' })
@@ -85,6 +86,33 @@ describe('Settings > ToggleRow', () => {
     await waitFor(() => expect(toggle.checked).toBe(false))
     expect(await screen.findByText('save failed')).toBeDefined()
     expect(app.appSettings.sendRequiresPassword).toBe(false)
+  })
+
+  it('asks for the password to turn it off and stays on until accepted', async () => {
+    app.appSettings.sendRequiresPassword = true
+    vi.mocked(postJSON).mockResolvedValueOnce({ ok: false, errMsg: 'wrong password' }).mockResolvedValueOnce({ ok: true })
+    render(<Settings />)
+
+    const toggle = screen.getByLabelText(/require password to send/i) as HTMLInputElement
+    fireEvent.click(toggle)
+    expect(postJSON).not.toHaveBeenCalled()
+    expect(toggle.checked).toBe(true)
+
+    const enter = (pw: string) => {
+      const input = screen.getByPlaceholderText('current password')
+      fireEvent.change(input, { target: { value: pw } })
+      fireEvent.submit(input.closest('form')!)
+    }
+    enter('wrong')
+    expect(await screen.findByText('wrong password')).toBeDefined()
+    expect(toggle.checked).toBe(true)
+    expect(app.appSettings.sendRequiresPassword).toBe(true)
+
+    enter('hunter22')
+    await waitFor(() => expect(toggle.checked).toBe(false))
+    expect(postJSON).toHaveBeenLastCalledWith('/api/setsendrequirespassword', { require: false, pass: 'hunter22' })
+    expect(app.appSettings.sendRequiresPassword).toBe(false)
+    expect(screen.queryByPlaceholderText('current password')).toBeNull()
   })
 })
 
@@ -104,6 +132,7 @@ describe('Settings > PasswordRow', () => {
 
   it('collapses the form and reports success on a completed change', async () => {
     vi.mocked(postJSON).mockResolvedValue({ ok: true })
+    vi.mocked(getJSON).mockResolvedValue({ ok: true, user: null, inited: true, lang: app.lang, langs: [] })
     render(<Settings />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Change' }))
@@ -130,5 +159,23 @@ describe('Settings > PasswordRow', () => {
     expect(button.disabled).toBe(true)
     fireEvent.submit(button.closest('form')!)
     expect(postJSON).not.toHaveBeenCalled()
+  })
+})
+
+describe('Settings > AutoLockRow', () => {
+  it('saves the picked time and reverts when the save fails', async () => {
+    vi.mocked(postJSON).mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce({ ok: false, errMsg: 'save failed' })
+    render(<Settings />)
+
+    const select = screen.getByLabelText('Auto-lock') as HTMLSelectElement
+    expect(select.value).toBe('0')
+    fireEvent.change(select, { target: { value: '30' } })
+    await waitFor(() => expect(app.appSettings.autoLockMinutes).toBe(30))
+    expect(postJSON).toHaveBeenLastCalledWith('/api/setautolock', { minutes: 30 })
+
+    fireEvent.change(select, { target: { value: '0' } })
+    expect(await screen.findByText('save failed')).toBeDefined()
+    expect(select.value).toBe('30')
+    expect(app.appSettings.autoLockMinutes).toBe(30)
   })
 })

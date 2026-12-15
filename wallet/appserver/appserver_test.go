@@ -97,6 +97,7 @@ type TCore struct {
 	sentDestTag          *uint32
 	sendRequiresPW       bool
 	sendRequiresPWErr    error
+	autoLockMinutes      uint32
 	setSendRequiresPWErr error
 	verifyPasswordErr    error
 	verifyPasswordDelay  time.Duration // stands in for the key derivation
@@ -348,6 +349,8 @@ func (*TCore) SetAPIToken(token string) error        { return nil }
 func (*TCore) APIToken() (string, error)             { return "", nil }
 func (c *TCore) SetSendRequiresPassword(bool) error  { return c.setSendRequiresPWErr }
 func (c *TCore) SendRequiresPassword() (bool, error) { return c.sendRequiresPW, c.sendRequiresPWErr }
+func (c *TCore) SetAutoLockMinutes(m uint32) error   { c.autoLockMinutes = m; return nil }
+func (c *TCore) AutoLockMinutes() (uint32, error)    { return c.autoLockMinutes, nil }
 func (c *TCore) SetAcceptedTermsVersion(v string) error {
 	if c.setAcceptedTermsErr != nil {
 		return c.setAcceptedTermsErr
@@ -1614,8 +1617,9 @@ func TestAPI_ToggleRatesource(t *testing.T) {
 	reader := new(TReader)
 
 	type rateSourceForm struct {
-		Disable bool   `json:"disable"`
-		Source  string `json:"source"`
+		Disable bool             `json:"disable"`
+		Source  string           `json:"source"`
+		Pass    encode.PassBytes `json:"pass"`
 	}
 
 	// Test enabling fiat rate sources.
@@ -1641,6 +1645,7 @@ func TestAPI_ToggleRatesource(t *testing.T) {
 		body := &rateSourceForm{
 			Disable: false,
 			Source:  test.source,
+			Pass:    encode.PassBytes("dummyAppPass"),
 		}
 		tCore.rateSourceErr = test.wantErr
 		ensureResponse(t, s.apiToggleRateSource, test.want, reader, writer, body, nil)
@@ -1669,6 +1674,7 @@ func TestAPI_ToggleRatesource(t *testing.T) {
 		body := &rateSourceForm{
 			Disable: true,
 			Source:  test.source,
+			Pass:    encode.PassBytes("dummyAppPass"),
 		}
 		tCore.rateSourceErr = test.wantErr
 		ensureResponse(t, s.apiToggleRateSource, test.want, reader, writer, body, nil)

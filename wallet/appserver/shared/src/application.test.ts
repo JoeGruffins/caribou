@@ -194,6 +194,37 @@ describe('Application session socket', () => {
     expect(FakeSocket.instances).toHaveLength(1)
   })
 
+  // The server drops the sockets and the old session before the response with
+  // the new cookies arrives.
+  for (const ok of [true, false]) {
+    it(`keeps the session and reopens the socket when a password change ${ok ? 'succeeds' : 'fails'}`, async () => {
+      await app.fetchAppState()
+      const onSessionEnd = vi.fn()
+      app.onSessionEnd = onSessionEnd
+      const fetch = window.fetch
+      ;(window as any).fetch = vi.fn(async (addr: string) => {
+        if (addr !== '/api/changeapppass') return fetch(addr)
+        if (ok) {
+          authed = false
+          const link = FakeSocket.instances[0]
+          if (link.onclose) link.onclose({ code: 1006 })
+          await new Promise(resolve => setTimeout(resolve, 50))
+          authed = true
+        }
+        return { status: 200, json: async () => ({ ok }) }
+      })
+
+      const change = app.changePassword('old', 'new')
+      await vi.advanceTimersByTimeAsync(100)
+      expect((await change).ok).toBe(ok)
+
+      expect(onSessionEnd).not.toHaveBeenCalled()
+      expect(app.authed).toBe(true)
+      expect(ws.stopped).toBe(false)
+      expect(FakeSocket.instances).toHaveLength(2)
+    })
+  }
+
   // The same handler must not turn an ordinary network blip into a logout, nor
   // bypass the reconnect backoff by opening a link from inside onclose.
   it('keeps reconnecting when the session is still live', async () => {

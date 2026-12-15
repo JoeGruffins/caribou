@@ -99,6 +99,6 @@ export function resetApp () {
   app.fiatRateUpdaters = {}
   app.noteReceivers = {}
   app.setForm = () => { }
-  app.appSettings = { sendRequiresPassword: false }
+  app.appSettings = { sendRequiresPassword: false, autoLockMinutes: 0 }
   app.pageData = { pageParts: [''], pageRoot: '', data: {}, query: new URLSearchParams() }
 }

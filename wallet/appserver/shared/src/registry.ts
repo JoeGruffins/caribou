@@ -435,6 +435,8 @@ export interface TxHistoryResult {
 // Settings page and returned with the /api/user response.
 export interface AppSettings {
   sendRequiresPassword: boolean
+  // autoLockMinutes is how long without activity locks the app, 0 for never.
+  autoLockMinutes: number
 }
 
 export interface AppState {

@@ -228,7 +228,7 @@ describe('useSwapForm execute', () => {
   })
 
   it('requires the password when sends require one', async () => {
-    app.appSettings = { sendRequiresPassword: true }
+    app.appSettings = { sendRequiresPassword: true, autoLockMinutes: 0 }
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
       if (path === '/api/feestate') return { ok: true, feeState: { send: 1000 } }
       if (path === '/api/intents/preview') return { ok: true, preview: previewFor(6e9) }

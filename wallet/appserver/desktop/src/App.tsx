@@ -5,6 +5,7 @@ import MainFrame from './components/MainFrame'
 import InitWizard from './components/InitWizard'
 import TermsScreen from './components/TermsScreen'
 import Loading from './components/Loading'
+import { reportActivity } from './activity'
 import {
   AppState,
   PageData
@@ -23,12 +24,14 @@ export const App = () => {
   }
 
   const start = async () => {
+    app.onSessionEnd = setAppState
     await app.start(setPageData, reRender)
     await resetAppState()
     if (!app.user && !pageData) app.loadPage('') // reset URL
   }
 
   useEffect(() => { start() }, [])
+  useEffect(reportActivity, [])
 
   if (appState === null) return <Loading />
 
