@@ -132,6 +132,13 @@ UTXO assets:
 
   Never move or remove an entry.
 
+### Go toolchain and dependencies
+
+- [ ] `GO_VERSION` and `GO_SHA256` in `release/Dockerfile` name the newest
+      patch release of their Go minor version.
+- [ ] The Vulnerability check workflow passes on `master`. It scans with that
+      Go version and the build tags releases use.
+
 ### Documentation
 
 - [ ] README: roadmap reflects what shipped and what is next; build
