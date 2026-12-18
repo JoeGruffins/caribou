@@ -54,22 +54,32 @@ jobs:
       - name: Install govulncheck
         run: go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
 
-      # Fails only on a vulnerability the code can reach. The tags are the
-      # ones release builds use. Scanning needs no Monero or Zcash library.
-      # Each vulnerability found is listed once in the report output, without
-      # its call traces.
+      # Fails only on a vulnerability the code can reach. What is reachable
+      # depends on the files a build selects, so each platform release builds
+      # target is scanned with its tags. The linux scans include Monero and
+      # Zcash, which need cgo but not the libraries. The others run with cgo
+      # off and so leave those two out, and the phone scans cover the bound
+      # package. Each vulnerability found is listed once in the report
+      # output, without its call traces.
       - name: Scan
         id: scan
         run: |
           mkdir -p wallet/appserver/desktop/dist
           touch wallet/appserver/desktop/dist/placeholder
           status=0
-          for tags in xmr,zec systray,xmr,zec mobile,xmr,zec; do
-            echo "== $tags"
-            govulncheck -tags "$tags" ./... > scan.txt || status=1
+          scan() {
+            echo "== $*"
+            env "$@" > scan.txt || status=1
             cat scan.txt
             cat scan.txt >> scans.txt
-          done
+          }
+          scan govulncheck -tags xmr,zec ./...
+          scan govulncheck -tags systray,xmr,zec ./...
+          scan govulncheck -tags mobile,xmr,zec ./...
+          scan CGO_ENABLED=0 GOOS=windows GOARCH=amd64 govulncheck -tags systray ./...
+          scan CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 govulncheck ./...
+          scan CGO_ENABLED=0 GOOS=android GOARCH=arm64 govulncheck -tags mobile ./wallet/mobile
+          scan CGO_ENABLED=0 GOOS=ios GOARCH=arm64 govulncheck -tags mobile ./wallet/mobile
           awk '
             /^Vulnerability #/ { show = !seen[$3]++; if (show) print $3; next }
             /Example traces found:/ || /^$/ { if (show) print ""; show = 0 }
